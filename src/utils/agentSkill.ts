@@ -10,12 +10,12 @@
 
 export const SENAY_VERIFIER_SKILL_MD = `---
 name: senay-verifier
-description: Integrate Ethiopian bank and mobile money receipt verification (Telebirr, CBE, Dashen Bank, Bank of Abyssinia, Awash Bank, CBE Birr, Safaricom M-Pesa) using the Senay Verifier API, on-device Google ML Kit / browser OCR+QR extraction, Client-Bounce geo-block bypass, merchant payout account settings, duplicate scan-count logging, and human-readable relative transaction time ("5 minutes ago" / within 10 minutes).
+description: Integrate Ethiopian bank and mobile money receipt verification (Telebirr, CBE, Dashen Bank, Bank of Abyssinia, Awash Bank, CBE Birr, Safaricom M-Pesa) into Native Mobile Apps (React Native, Flutter), Capacitor/Ionic PWAs, and Browser PWAs using the Senay Verifier API, on-device Google ML Kit / Web OCR+QR extraction, CORS-free native Client-Bounce, Web Share Target, merchant payout settings, duplicate scan-count logging, and relative transaction time.
 ---
 
 # Senay Verifier Integration Skill
 
-Use this skill when building or updating a mobile app, POS/cashier app, e-commerce checkout, Telegram bot, or backend service that verifies Ethiopian payment receipts against official bank ledgers via **Senay Verifier** (\`https://verifier.senaycreatives.com\`).
+Use this skill when building or updating a **native mobile app (React Native / Flutter), Capacitor/Ionic PWA, browser PWA**, POS/cashier app, e-commerce checkout, Telegram bot, or backend service that verifies Ethiopian payment receipts against official bank ledgers via **Senay Verifier** (\`https://verifier.senaycreatives.com\`).
 
 ---
 
@@ -549,28 +549,134 @@ export async function verifyWithMerchantGuard(params: {
 
 ---
 
-## 5. Browser & Mobile Client-Bounce SDKs
+## 5. Mobile Apps & PWAs (Native, Capacitor/Ionic PWA, and Browser PWA)
 
-### Web Browsers (Strict CORS-Safe Integration + Ethiopian Relay)
-\`transactioninfo.ethiotelecom.et\` does **not** return \`Access-Control-Allow-Origin\` headers and enforces \`X-RateLimit-Limit: 5\`. Standard browser \`fetch()\` calls directly to Ethio Telecom **always fail CORS**, and cross-origin \`<iframe>\` reads are blocked by browser Same-Origin Policy.
+Always pick the Telebirr Client-Bounce transport matching the host app's runtime:
 
-Use **one** of these two supported web patterns:
-1. **Zero-Bounce Server Relay (Best for Production Web & Backend APIs)**: Run \`scripts/telebirr-relay.mjs\` on any Ethiopian host/VPS and configure \`FALLBACK_PROXIES\` on Senay Verifier. All \`POST /verify\` and \`POST /verify-telebirr\` API calls succeed automatically with \`200 OK\`.
-2. **CORS-Safe Browser Popup Bounce (\`/sdk/senay-browser.js\`)**: Never call \`fetch(clientBounce.targetUrl)\` in browser JS. Load \`https://verifier.senaycreatives.com/sdk/senay-browser.js\` and let \`SenayVerifierBrowser.verify(...)\` handle \`GEO_BLOCKED\` via popup + auto-clipboard bounce (\`POST /verify-telebirr\` also accepts copied plain receipt text in \`html\`, \`text\`, or \`receiptText\`).
+| App Runtime | Can Fetch \`ethiotelecom.et\` Directly? | Recommended Telebirr Verification Flow |
+| :--- | :--- | :--- |
+| **React Native / Expo / Flutter** | **Yes** (native HTTP, no CORS) | Call \`POST /verify\`; on \`GEO_BLOCKED\`, silently \`GET clientBounce.targetUrl\` from device and bounce \`{ reference, html }\` |
+| **Capacitor / Ionic / Cordova PWA** | **Yes via Native HTTP plugin** (\`CapacitorHttp\`, NOT \`window.fetch\`) | Use \`CapacitorHttp.get({ url: clientBounce.targetUrl })\` (bypasses WebView CORS cleanly with zero popups) |
+| **Browser-Installed PWA (with Ethiopian Relay)** | **Yes (transparent on backend)** | Run \`scripts/telebirr-relay.mjs\` + set \`FALLBACK_PROXIES\` on server → single \`POST /verify\` call, zero popups |
+| **Browser-Installed PWA (no relay)** | **No** (browser CORS blocks \`fetch()\`; cross-origin \`<iframe>\` cannot be read by JS) | Load \`/sdk/senay-browser.js\` (\`SenayVerifierBrowser.verify\`) + add Web \`share_target\` in \`manifest.json\` |
 
-\`\`\`html
-<script src="https://verifier.senaycreatives.com/sdk/senay-browser.js"></script>
-<script>
-  const result = await SenayVerifierBrowser.verify({
-    baseUrl: 'https://verifier.senaycreatives.com',
-    endpoint: '/api/my-backend-verify-proxy', // Recommended: proxy through your backend so x-api-key stays server-side
-    reference: 'DL768S2IVE',
-    expectedAmount: 350,
+> **Ethio Telecom Rate-Limit Rule:** \`transactioninfo.ethiotelecom.et\` enforces \`X-RateLimit-Limit: 5\` per IP window and returns HTTP \`504\` when exceeded. Cache verified receipts locally, never fire speculative CORS \`fetch()\` calls in browser WebViews, and only try \`0\`/\`O\` OCR fallback candidates if Ethio Telecom responds \`"This request is not correct"\`.
+
+---
+
+### A. Capacitor / Ionic PWA (Zero-Popup Native HTTP Client Bounce)
+In Capacitor PWAs, standard \`fetch()\` inside the WebView is still blocked by CORS on \`ethiotelecom.et\`. Always route \`clientBounce.targetUrl\` through \`CapacitorHttp.get\` (or a native HTTP plugin), which executes in Android/iOS native networking:
+
+\`\`\`ts
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+
+export async function verifyInCapacitorPwa(params: {
+  backendVerifyUrl: string;
+  reference?: string;
+  qrPayload?: string;
+  ocrText?: string;
+  expectedAmount?: number;
+  expectedReceiverAccount?: string;
+}) {
+  // 1. Primary verify (works immediately for CBE, Dashen, BoA, Awash, M-Pesa, or relayed Telebirr)
+  const firstRes = await fetch(params.backendVerifyUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      reference: params.reference,
+      qrPayload: params.qrPayload,
+      ocrText: params.ocrText,
+      expectedAmount: params.expectedAmount,
+      expectedReceiverAccount: params.expectedReceiverAccount,
+    }),
   });
-</script>
+  const firstData = await firstRes.json();
+
+  if (firstRes.ok && (firstData.success || firstData.verified)) {
+    return firstData;
+  }
+
+  // 2. GEO_BLOCKED: use native CapacitorHttp on Ethiopian phone network (bypasses WebView CORS silently)
+  if (firstData.code === 'GEO_BLOCKED' && firstData.clientBounce?.required && Capacitor.isNativePlatform()) {
+    const receiptResp = await CapacitorHttp.get({
+      url: firstData.clientBounce.targetUrl,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,*/*',
+      },
+      responseType: 'text',
+    });
+
+    const html = typeof receiptResp.data === 'string' ? receiptResp.data : String(receiptResp.data ?? '');
+    if (/This request is not correct|Request Not Found/i.test(html)) {
+      return { success: false, code: 'RECEIPT_NOT_FOUND', error: 'Telebirr transaction not found on Ethio Telecom.' };
+    }
+
+    const secondRes = await fetch(params.backendVerifyUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        reference: firstData.clientBounce.payloadTemplate.reference,
+        html,
+        expectedAmount: params.expectedAmount,
+        expectedReceiverAccount: params.expectedReceiverAccount,
+      }),
+    });
+    return secondRes.json();
+  }
+
+  // 3. Fallback for non-native PWA browser session
+  if (firstData.code === 'GEO_BLOCKED' && firstData.clientBounce?.required && (window as any).SenayVerifierBrowser) {
+    return (window as any).SenayVerifierBrowser.openTelebirrBounce({
+      baseUrl: 'https://verifier.senaycreatives.com',
+      endpoint: params.backendVerifyUrl,
+      reference: firstData.clientBounce.payloadTemplate.reference,
+      targetUrl: firstData.clientBounce.targetUrl,
+      expectedAmount: params.expectedAmount,
+      expectedReceiverAccount: params.expectedReceiverAccount,
+    });
+  }
+
+  return firstData;
+}
 \`\`\`
 
-### React Native / Expo (Google ML Kit + Telebirr Client Bounce)
+---
+
+### B. Browser-Installed PWA (Share Sheet + \`/sdk/senay-browser.js\` + Optional Ethiopian Relay)
+For pure web PWAs (installed from Chrome/Edge/Safari without a native shell):
+1. Add **Web Share Target** to \`manifest.json\` so users can share a receipt screenshot, SMS text, or Telebirr link straight from the Android/iOS Share Sheet into your PWA without typing anything:
+   \`\`\`json
+   {
+     "share_target": {
+       "action": "/verify-share",
+       "method": "POST",
+       "enctype": "multipart/form-data",
+       "params": {
+         "title": "title",
+         "text": "text",
+         "url": "url",
+         "files": [{ "name": "receipt", "accept": ["image/*"] }]
+       }
+     }
+   }
+   \`\`\`
+2. Load \`https://verifier.senaycreatives.com/sdk/senay-browser.js\` so \`GEO_BLOCKED\` never wastes rate-limit on CORS-blocked \`fetch()\` or breaks in cross-origin iframes (unless you deploy \`scripts/telebirr-relay.mjs\` in \`FALLBACK_PROXIES\`, in which case \`POST /verify\` resolves with \`200 OK\` automatically):
+   \`\`\`html
+   <script src="https://verifier.senaycreatives.com/sdk/senay-browser.js"></script>
+   <script>
+     const result = await SenayVerifierBrowser.verify({
+       baseUrl: 'https://verifier.senaycreatives.com',
+       endpoint: '/api/my-backend-verify-proxy', // Proxy through your backend so x-api-key stays server-side
+       reference: 'DL768S2IVE',
+       expectedAmount: 350,
+     });
+   </script>
+   \`\`\`
+
+---
+
+### C. React Native / Expo (Google ML Kit + Silent Telebirr Client Bounce)
 \`\`\`ts
 import BarcodeScanning from '@react-native-ml-kit/barcode-scanning';
 import TextRecognition from '@react-native-ml-kit/text-recognition';
@@ -619,7 +725,7 @@ export async function scanAndVerifyOnDevice(
 }
 \`\`\`
 
-### Flutter / Dart (Google ML Kit + Client Bounce + Relative Time)
+### D. Flutter / Dart (Google ML Kit + Client Bounce + Relative Time)
 \`\`\`dart
 import 'dart:convert';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';

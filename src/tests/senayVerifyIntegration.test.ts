@@ -241,6 +241,9 @@ test('Agent Skill: exposes valid frontmatter and discovery manifest', () => {
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('logAndCountReceiptScan'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('describeTransactionTime'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('RECEIPT_NOT_FOUND'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('CapacitorHttp'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('share_target'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('SenayVerifierBrowser'));
 
   const manifest = getSkillIndexManifest('https://verifier.senaycreatives.com');
   assert.equal(manifest.skills.length, 1);
