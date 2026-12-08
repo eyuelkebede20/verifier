@@ -98,8 +98,8 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
             if (!result) {
                 res.status(404).json({
                     success: false,
-                    error: 'Receipt not found or upstream Telebirr portal is geo-blocked from this server.',
-                    clientBounce: buildTelebirrBounceInstructions(cleanRef),
+                    code: 'RECEIPT_NOT_FOUND',
+                    error: 'Telebirr receipt not found. Please check the transaction number and try again.',
                 });
                 return;
             }
@@ -116,17 +116,20 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
             logger.error('Telebirr verification error:', err);
 
             if (err.name === 'TelebirrVerificationError') {
-                res.status(502).json({
+                const isTransport = err.kind === 'transport';
+                res.status(isTransport ? 502 : 404).json({
                     success: false,
+                    code: isTransport ? 'GEO_BLOCKED' : 'RECEIPT_NOT_FOUND',
                     error: err.message,
                     details: err.details,
-                    clientBounce: buildTelebirrBounceInstructions(cleanRef),
+                    ...(isTransport ? { clientBounce: buildTelebirrBounceInstructions(cleanRef) } : {}),
                 });
                 return;
             }
 
             res.status(500).json({
                 success: false,
+                code: 'UPSTREAM_UNAVAILABLE',
                 error: 'Server error verifying Telebirr receipt.',
                 message: err instanceof Error ? err.message : 'Unknown error',
                 clientBounce: buildTelebirrBounceInstructions(cleanRef),

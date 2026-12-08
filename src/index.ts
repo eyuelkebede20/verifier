@@ -269,42 +269,142 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     let resultData: any = null;
     let detectedProvider = selectedBank;
 
+    const throwVerificationError = (opts: {
+      message: string;
+      code?: string;
+      statusCode?: number;
+      provider?: string;
+      clientBounce?: unknown;
+    }): never => {
+      const err: any = new Error(opts.message);
+      err.code = opts.code;
+      err.statusCode = opts.statusCode;
+      err.provider = opts.provider;
+      err.clientBounce = opts.clientBounce;
+      throw err;
+    };
+
     if (selectedBank === 'telebirr') {
       if (html && typeof html === 'string' && html.trim().length > 0) {
+        if (isCloudflareChallenge(html)) {
+          throwVerificationError({
+            message: 'Provided HTML is a Cloudflare security challenge rather than a Telebirr receipt.',
+            code: 'GEO_BLOCKED',
+            statusCode: 422,
+            provider: 'telebirr',
+            clientBounce: trimmedRef ? buildTelebirrBounceInstructions(trimmedRef) : undefined,
+          });
+        }
         const parsed = scrapeTelebirrReceipt(html);
         if (parsed && isValidReceipt(parsed)) {
           resultData = parsed;
         } else {
-          throw new Error('Could not parse valid Telebirr receipt from provided HTML.');
+          throwVerificationError({
+            message: 'Could not parse valid Telebirr receipt from provided HTML.',
+            code: 'PARSE_FAILED',
+            statusCode: 422,
+            provider: 'telebirr',
+          });
         }
       } else {
-        const data = await verifyTelebirr(trimmedRef);
-        if (!data) throw new Error('Telebirr receipt not found or could not be parsed.');
-        resultData = data;
+        try {
+          const data = await verifyTelebirr(trimmedRef);
+          if (!data) {
+            throwVerificationError({
+              message: 'Telebirr receipt not found. Please verify the transaction number.',
+              code: 'RECEIPT_NOT_FOUND',
+              statusCode: 404,
+              provider: 'telebirr',
+            });
+          }
+          resultData = data;
+        } catch (tbErr: any) {
+          if (tbErr?.name === 'TelebirrVerificationError') {
+            const isTransport = tbErr.kind === 'transport';
+            throwVerificationError({
+              message: tbErr.message,
+              code: isTransport ? 'GEO_BLOCKED' : 'RECEIPT_NOT_FOUND',
+              statusCode: isTransport ? 502 : 404,
+              provider: 'telebirr',
+              clientBounce: isTransport ? buildTelebirrBounceInstructions(trimmedRef) : undefined,
+            });
+          }
+          throw tbErr;
+        }
       }
     } else if (selectedBank === 'cbe') {
       const result = await verifyCBE(trimmedRef, resolvedSuffix || undefined);
-      if (!result.success) throw new Error(result.error || 'CBE verification failed.');
+      if (!result.success) {
+        throwVerificationError({
+          message: result.error || 'CBE verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || 422,
+          provider: 'cbe',
+        });
+      }
       resultData = result;
     } else if (selectedBank === 'dashen') {
       const result = await verifyDashen(trimmedRef, typeof html === 'string' ? html : undefined);
-      if (!result.success) throw new Error(result.error || 'Dashen verification failed.');
+      if (!result.success) {
+        throwVerificationError({
+          message: result.error || 'Dashen verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || 422,
+          provider: 'dashen',
+        });
+      }
       resultData = result;
     } else if (selectedBank === 'abyssinia') {
       const result = await verifyAbyssinia(trimmedRef, resolvedSuffix || undefined);
-      if (!result.success) throw new Error(result.error || 'Bank of Abyssinia verification failed.');
+      if (!result.success) {
+        throwVerificationError({
+          message: result.error || 'Bank of Abyssinia verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || 422,
+          provider: 'abyssinia',
+        });
+      }
       resultData = result;
     } else if (selectedBank === 'awash') {
       const result = await verifyAwash(trimmedRef, typeof html === 'string' ? html : undefined);
-      if (!result.success) throw new Error(result.error || 'Awash Bank verification failed.');
+      if (!result.success) {
+        throwVerificationError({
+          message: result.error || 'Awash Bank verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || (result.errorKind === 'invalid_input' ? 400 : 422),
+          provider: 'awash',
+        });
+      }
       resultData = result;
     } else if (selectedBank === 'cbebirr') {
-      if (!resolvedPhone) throw new Error('CBE Birr requires the customer phone number.');
+      if (!resolvedPhone) {
+        throwVerificationError({
+          message: 'CBE Birr requires the customer phone number.',
+          code: 'INVALID_REFERENCE',
+          statusCode: 400,
+          provider: 'cbebirr',
+        });
+      }
       const result = await verifyCBEBirr(trimmedRef, resolvedPhone);
+      if ('success' in result && result.success === false) {
+        throwVerificationError({
+          message: result.error || 'CBE Birr verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || 422,
+          provider: 'cbebirr',
+        });
+      }
       resultData = result;
     } else if (selectedBank === 'mpesa') {
       const result = await verifyMpesa(trimmedRef);
-      if (!result.success) throw new Error(result.error || 'M-Pesa verification failed.');
+      if (!result.success) {
+        throwVerificationError({
+          message: result.error || 'M-Pesa verification failed.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.statusCode || 422,
+          provider: 'mpesa',
+        });
+      }
       resultData = result;
     } else {
       // Smart universal verify
@@ -317,9 +417,13 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
         ocrText: typeof ocrText === 'string' ? ocrText : undefined,
       });
       if (!result.success) {
-        const err: any = new Error(result.error || 'Could not verify transaction with detected bank.');
-        err.clientBounce = result.clientBounce;
-        throw err;
+        throwVerificationError({
+          message: result.error || 'Could not verify transaction with detected bank.',
+          code: result.code || 'VERIFICATION_FAILED',
+          statusCode: result.httpStatus || 422,
+          provider: result.provider?.toLowerCase(),
+          clientBounce: result.clientBounce,
+        });
       }
       resultData = (result.data as any)?.data || result.data;
       if (result.provider) detectedProvider = result.provider.toLowerCase();
@@ -387,8 +491,11 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     res.json(responsePayload);
   } catch (err: any) {
     logger.warn(`Public verification failed: ${err.message}`);
-    res.status(422).json({
+    const statusCode = typeof err.statusCode === 'number' ? err.statusCode : 422;
+    res.status(statusCode).json({
       success: false,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.provider ? { provider: err.provider } : {}),
       error: err.message || 'Verification could not be completed.',
       ...(err.clientBounce ? { clientBounce: err.clientBounce } : {}),
     });
@@ -569,8 +676,8 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
     if (!result) {
       res.status(404).json({
         success: false,
-        error: 'Receipt not found or upstream Telebirr portal is geo-blocked from this server.',
-        clientBounce: buildTelebirrBounceInstructions(cleanRef),
+        code: 'RECEIPT_NOT_FOUND',
+        error: 'Telebirr receipt not found. Please check the transaction number and try again.',
       });
       return;
     }
@@ -582,10 +689,13 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
     receiptCache.set('telebirr', cleanRef, result);
     res.json({ success: true, data: result });
   } catch (err: any) {
-    res.status(502).json({
+    const isTransport = err?.name === 'TelebirrVerificationError' && err?.kind === 'transport';
+    const isDomain = err?.name === 'TelebirrVerificationError' && err?.kind === 'domain';
+    res.status(isDomain ? 404 : 502).json({
       success: false,
+      code: isDomain ? 'RECEIPT_NOT_FOUND' : 'GEO_BLOCKED',
       error: err?.message || 'Telebirr verification failed.',
-      clientBounce: buildTelebirrBounceInstructions(cleanRef),
+      ...(isTransport || !isDomain ? { clientBounce: buildTelebirrBounceInstructions(cleanRef) } : {}),
     });
   }
 });
@@ -593,7 +703,7 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
 app.post('/verify-cbe', async (req: Request, res: Response): Promise<void> => {
   const { reference, accountSuffix } = req.body;
   if (!reference) {
-    res.status(400).json({ success: false, error: 'Missing reference.' });
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference.' });
     return;
   }
 
@@ -612,43 +722,51 @@ app.post('/verify-cbe', async (req: Request, res: Response): Promise<void> => {
 
   try {
     const result = await verifyCBE(reference, accountSuffix);
+    if (!result.success) {
+      res.status(result.statusCode || 422).json(result);
+      return;
+    }
     res.json(result);
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'CBE verification failed.' });
+    res.status(502).json({ success: false, code: 'UPSTREAM_UNAVAILABLE', error: err?.message || 'CBE verification failed.' });
   }
 });
 
 app.post('/verify-dashen', async (req: Request, res: Response): Promise<void> => {
   const { reference, html } = req.body || {};
   if (!reference && !html) {
-    res.status(400).json({ success: false, error: 'Missing reference or html.' });
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference or html.' });
     return;
   }
 
   try {
     const result = await verifyDashen(reference || '', html);
+    if (!result.success) {
+      res.status(result.statusCode || 422).json(result);
+      return;
+    }
     res.json(result);
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'Dashen verification failed.' });
+    res.status(502).json({ success: false, code: 'UPSTREAM_UNAVAILABLE', error: err?.message || 'Dashen verification failed.' });
   }
 });
 
 app.post('/verify-abyssinia', async (req: Request, res: Response): Promise<void> => {
   const { reference, suffix } = req.body || {};
   if (!reference) {
-    res.status(400).json({ success: false, error: 'Missing reference, slip URL, or encrypted BoA QR payload.' });
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference, slip URL, or encrypted BoA QR payload.' });
     return;
   }
 
   try {
     const result = await verifyAbyssinia(reference, suffix);
-    if (!result.success && result.statusCode === 400) {
-      res.status(400).json(result);
+    if (!result.success) {
+      res.status(result.statusCode || 422).json(result);
       return;
     }
     res.json(result);
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'Abyssinia verification failed.' });
+    res.status(502).json({ success: false, code: 'UPSTREAM_UNAVAILABLE', error: err?.message || 'Abyssinia verification failed.' });
   }
 });
 
@@ -710,37 +828,58 @@ app.get('/verify-awash', async (req: Request, res: Response): Promise<void> => {
 app.post('/verify-cbebirr', async (req: Request, res: Response): Promise<void> => {
   const { receiptNumber, phoneNumber } = req.body;
   if (!receiptNumber || !phoneNumber) {
-    res.status(400).json({ success: false, error: 'Missing receiptNumber or phoneNumber.' });
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing receiptNumber or phoneNumber.' });
     return;
   }
 
   try {
     const result = await verifyCBEBirr(receiptNumber, phoneNumber);
+    if ('success' in result && result.success === false) {
+      res.status(result.statusCode || 422).json(result);
+      return;
+    }
     res.json({ success: true, data: result });
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'CBE Birr verification failed.' });
+    res.status(502).json({ success: false, code: 'UPSTREAM_UNAVAILABLE', error: err?.message || 'CBE Birr verification failed.' });
   }
 });
 
 app.post('/verify-mpesa', async (req: Request, res: Response): Promise<void> => {
   const { reference } = req.body;
   if (!reference) {
-    res.status(400).json({ success: false, error: 'Missing reference.' });
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference.' });
     return;
   }
 
   try {
     const result = await verifyMpesa(reference);
+    if (!result.success) {
+      res.status(result.statusCode || 422).json(result);
+      return;
+    }
     res.json(result);
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'M-Pesa verification failed.' });
+    res.status(502).json({ success: false, code: 'UPSTREAM_UNAVAILABLE', error: err?.message || 'M-Pesa verification failed.' });
   }
 });
 
 // 7. Global Error Handler
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as any)?.status === 400)) {
+    res.status(400).json({
+      success: false,
+      code: 'INVALID_JSON',
+      error: 'Malformed JSON request body.',
+    });
+    return;
+  }
   logger.error('Unhandled server error:', err);
-  res.status(500).json({ success: false, error: 'Internal server error.' });
+  const status = typeof err?.statusCode === 'number' ? err.statusCode : typeof err?.status === 'number' ? err.status : 500;
+  res.status(status).json({
+    success: false,
+    code: err?.code || (status >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR'),
+    error: status >= 500 ? 'Internal server error.' : (err?.message || 'Request failed.'),
+  });
 });
 
 // Start Server

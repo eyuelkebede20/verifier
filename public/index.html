@@ -3292,16 +3292,32 @@
           body: JSON.stringify({ reference, bank: currentBank, suffix, phoneNumber })
         });
 
-        const data = await res.json();
+        const rawBody = await res.text();
+        let data = {};
+        try {
+          data = rawBody ? JSON.parse(rawBody) : {};
+        } catch (_) {
+          data = {
+            success: false,
+            code: 'UPSTREAM_UNAVAILABLE',
+            error: `Verification gateway returned HTTP ${res.status} (non-JSON response). Please try again.`,
+          };
+        }
         lastVerifiedData = data;
 
         if (!res.ok || !data.success) {
-          showError(data.error || 'Verification failed. The bank could not match this reference.', reference);
+          showError(
+            data.error || 'Verification failed. The bank could not match this reference.',
+            reference,
+            { ...data, httpStatus: res.status }
+          );
         } else {
           showSuccess(data);
         }
       } catch (err) {
-        showError('Network connectivity error reaching verification gateway: ' + err.message, reference);
+        showError('Network connectivity error reaching verification gateway: ' + err.message, reference, {
+          code: 'UPSTREAM_UNAVAILABLE',
+        });
       } finally {
         submitBtn.disabled = false;
         btnText.textContent = isUkServerModeActive() ? 'Verify Settlement (UK Cloud)' : 'Verify Settlement (Local Direct)';
@@ -3397,35 +3413,49 @@
       `;
     }
 
-    function showError(msg, customRef) {
-      const container = document.getElementById('resultContainer');
-      const cleanRef = customRef || document.getElementById('refInput').value.trim();
-      const isTelebirr = currentBank === 'telebirr' || (msg && msg.toLowerCase().includes('telebirr'));
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
-      if (isTelebirr && cleanRef) {
+    function showError(msg, customRef, errorData) {
+      const container = document.getElementById('resultContainer');
+      const cleanRef = (customRef || document.getElementById('refInput').value || '').trim();
+      const code = errorData?.code || '';
+      const provider = (errorData?.provider || currentBank || '').toUpperCase();
+      const hasBounce = Boolean(errorData?.clientBounce?.required) || code === 'GEO_BLOCKED';
+      const safeMsg = escapeHtml(msg || 'Verification failed.');
+      const safeRefUrl = encodeURIComponent(cleanRef);
+
+      // 1. Geo-block / Ethio Telecom unreachable -> Offer Ethiopian Client Bounce
+      if (hasBounce && cleanRef) {
         container.innerHTML = `
           <div class="alert-error" style="align-items: flex-start; text-align: left;">
             <svg width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink: 0; margin-top: 2px;"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
             <div style="flex: 1;">
-              <h4 style="margin: 0 0 4px 0; color: #FCA5A5; font-size: 0.95rem;">UK Server Geo-Block Notice</h4>
+              <h4 style="margin: 0 0 4px 0; color: #FCA5A5; font-size: 0.95rem;">Telebirr Server Geo-Block / Upstream Timeout</h4>
               <p style="margin: 0 0 10px 0; font-size: 0.83rem; color: #CBD5E1; line-height: 1.5;">
-                Ethio Telecom firewalls reject direct HTTP requests from European/UK cloud hosting datacenters.
+                ${safeMsg}
               </p>
               <div style="background: rgba(0, 0, 0, 0.4); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: var(--radius-sm); padding: 12px; margin-top: 6px;">
                 <div style="font-weight: 700; font-size: 0.8rem; color: #90B0FF; margin-bottom: 8px;">
                   ⚡ Bounce Call Through Ethiopian Device (Client Verification)
                 </div>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                  <button type="button" class="tool-btn tool-btn-scan" onclick="switchToLocalAndVerify('${encodeURIComponent(cleanRef)}')" style="background: rgba(16, 185, 129, 0.2); border-color: rgba(16, 185, 129, 0.5); color: #34D399; padding: 6px 12px; font-size: 0.78rem; font-weight: 700;">
-                    🇪🇹 Switch to Local Mode & Verify
+                  <button type="button" id="btnBounceSwitchLocal" class="tool-btn tool-btn-scan" style="background: rgba(16, 185, 129, 0.2); border-color: rgba(16, 185, 129, 0.5); color: #34D399; padding: 6px 12px; font-size: 0.78rem; font-weight: 700;">
+                    🇪🇹 Switch to Local Mode &amp; Verify
                   </button>
-                  <a href="https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}" target="_blank" rel="noopener noreferrer" class="tool-btn tool-btn-scan" style="text-decoration: none; padding: 6px 12px; font-size: 0.78rem;">
+                  <a href="https://transactioninfo.ethiotelecom.et/receipt/${safeRefUrl}" target="_blank" rel="noopener noreferrer" class="tool-btn tool-btn-scan" style="text-decoration: none; padding: 6px 12px; font-size: 0.78rem;">
                     🔗 Open Official Receipt
                   </a>
-                  <button type="button" class="tool-btn tool-btn-sanitize" onclick="openLocalCaptureModal('${encodeURIComponent(cleanRef)}')" style="padding: 6px 12px; font-size: 0.78rem;">
-                    📋 1-Tap Paste & Verify
+                  <button type="button" id="btnBouncePaste" class="tool-btn tool-btn-sanitize" style="padding: 6px 12px; font-size: 0.78rem;">
+                    📋 1-Tap Paste &amp; Verify
                   </button>
-                  <button type="button" class="tool-btn tool-btn-gallery" onclick="document.getElementById('galleryFileInput').click()" style="padding: 6px 12px; font-size: 0.78rem;">
+                  <button type="button" class="tool-btn tool-btn-gallery" onclick="openOcrModal(); document.getElementById('ocrFileInput').click();" style="padding: 6px 12px; font-size: 0.78rem;">
                     🖼️ OCR Receipt Screenshot
                   </button>
                 </div>
@@ -3436,15 +3466,44 @@
             </div>
           </div>
         `;
+        document.getElementById('btnBounceSwitchLocal')?.addEventListener('click', () => switchToLocalAndVerify(cleanRef));
+        document.getElementById('btnBouncePaste')?.addEventListener('click', () => openLocalCaptureModal(cleanRef));
         return;
       }
 
+      // 2. Upstream Bank / Gateway Server Error (502/504/Timeout/Network)
+      if (code === 'UPSTREAM_UNAVAILABLE' || code === 'UPSTREAM_TIMEOUT') {
+        container.innerHTML = `
+          <div class="alert-error" style="align-items: flex-start; text-align: left;">
+            <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink: 0; margin-top: 2px;"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+            <div style="flex: 1;">
+              <h4 style="margin: 0 0 4px 0;">Bank Server Unavailable (${escapeHtml(provider || 'UPSTREAM')})</h4>
+              <p style="margin: 0 0 10px 0;">${safeMsg}</p>
+              <button type="button" class="tool-btn tool-btn-scan" onclick="document.getElementById('verifyForm').dispatchEvent(new Event('submit'))" style="padding: 6px 12px; font-size: 0.78rem;">
+                🔄 Retry Verification
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      // 3. Receipt Not Found / Invalid Reference / Assertion Failed
+      const heading =
+        code === 'RECEIPT_NOT_FOUND'
+          ? `Receipt Not Found (${escapeHtml(provider && provider !== 'UNIVERSAL' ? provider : 'Bank Ledger')})`
+          : code === 'INVALID_REFERENCE'
+          ? 'Invalid Reference or Missing Details'
+          : code === 'ASSERTION_FAILED'
+          ? 'Receipt Details Mismatch'
+          : 'Verification Failed';
+
       container.innerHTML = `
-        <div class="alert-error">
-          <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+        <div class="alert-error" style="align-items: flex-start; text-align: left;">
+          <svg width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink: 0; margin-top: 2px;"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
           <div>
-            <h4>Verification Failed</h4>
-            <p>${msg}</p>
+            <h4 style="margin: 0 0 4px 0;">${heading}</h4>
+            <p style="margin: 0;">${safeMsg}</p>
           </div>
         </div>
       `;

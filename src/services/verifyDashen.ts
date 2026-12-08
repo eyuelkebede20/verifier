@@ -30,6 +30,8 @@ export interface DashenVerifyResult {
     discountAmount?: number;
     total?: number;
     error?: string;
+    code?: string;
+    statusCode?: number;
 }
 
 function titleCase(str: string): string {
@@ -128,6 +130,8 @@ export async function verifyDashen(
 
     const url = `https://receipt.dashensuperapp.com/receipt/${cleanRef}`;
     const maxRetries = 3;
+    let pdfConfirmedNotFound = false;
+    let pdfTransportError = false;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
@@ -148,6 +152,7 @@ export async function verifyDashen(
             const isLastAttempt = attempt === maxRetries;
             const status = error.response?.status;
             if (status === 404 || status === 400 || status === 401 || status === 403) {
+                pdfConfirmedNotFound = true;
                 logger.warn(`⚠️ Dashen PDF portal returned HTTP ${status}, trying receipts.dashenbanksc.com HTML portal...`);
                 break;
             }
@@ -155,6 +160,7 @@ export async function verifyDashen(
             logger.warn(`⚠️ Dashen receipt fetch failed (Attempt ${attempt}/${maxRetries}): ${error.message}`);
 
             if (isLastAttempt) {
+                pdfTransportError = true;
                 logger.warn('⚠️ Dashen PDF portal exhausted retries, trying receipts.dashenbanksc.com HTML portal...');
                 break;
             }
@@ -182,12 +188,33 @@ export async function verifyDashen(
         }
         return {
             success: false,
+            code: 'RECEIPT_NOT_FOUND',
+            statusCode: 404,
             error: parsed.error || 'Dashen receipt not found or invalid transaction reference.',
         };
     } catch (htmlErr: any) {
+        const htmlStatus = htmlErr?.response?.status;
         logger.warn(`⚠️ Dashen HTML fallback failed: ${htmlErr?.message || htmlErr}`);
+        if (htmlStatus === 404 || htmlStatus === 400 || pdfConfirmedNotFound) {
+            return {
+                success: false,
+                code: 'RECEIPT_NOT_FOUND',
+                statusCode: 404,
+                error: 'Dashen receipt not found or invalid transaction reference.',
+            };
+        }
+        if (pdfTransportError || !htmlStatus || htmlStatus >= 500) {
+            return {
+                success: false,
+                code: 'UPSTREAM_UNAVAILABLE',
+                statusCode: 502,
+                error: 'Dashen Bank receipt server is temporarily unavailable or timed out.',
+            };
+        }
         return {
             success: false,
+            code: 'RECEIPT_NOT_FOUND',
+            statusCode: 404,
             error: 'Dashen receipt not found or invalid transaction reference.',
         };
     }

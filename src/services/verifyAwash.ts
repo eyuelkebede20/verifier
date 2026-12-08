@@ -23,6 +23,8 @@ export interface AwashVerifyResult {
   date?: Date;
   status?: string;
   error?: string;
+  code?: string;
+  statusCode?: number;
   errorKind?: 'network' | 'fake' | 'not_found' | 'invalid_input';
   rawDetails?: Record<string, string>;
 }
@@ -278,6 +280,8 @@ export async function verifyAwash(
       return {
         success: false,
         receiptUrl: targetUrl,
+        code: 'RECEIPT_NOT_FOUND',
+        statusCode: 404,
         error: 'Receipt not found on Awash Bank server.',
         errorKind: 'not_found',
       };
@@ -286,6 +290,8 @@ export async function verifyAwash(
     return {
       success: false,
       receiptUrl: targetUrl,
+      code: 'UPSTREAM_UNAVAILABLE',
+      statusCode: 502,
       error: err?.message || 'Could not reach Awash Bank receipt server.',
       errorKind: 'network',
     };

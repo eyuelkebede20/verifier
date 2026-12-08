@@ -1,7 +1,6 @@
 import axios from 'axios';
 import { sharedHttpsAgent } from '../utils/httpClient';
 import pdfParse from 'pdf-parse';
-import { VerifyResult } from './verifyCBE';
 import logger from '../utils/logger';
 
 export interface CBEBirrReceipt {
@@ -26,7 +25,7 @@ export interface CBEBirrReceipt {
 export async function verifyCBEBirr(
   receiptNumber: string,
   phoneNumber: string
-): Promise<CBEBirrReceipt | { success: false; error: string }> {
+): Promise<CBEBirrReceipt | { success: false; error: string; code?: string; statusCode?: number }> {
   try {
     logger.info(`[CBEBirr] Starting verification for receipt: ${receiptNumber}, phone: ${phoneNumber}`);
 
@@ -49,7 +48,12 @@ export async function verifyCBEBirr(
 
     if (response.status !== 200) {
       logger.error(`[CBEBirr] Failed to fetch PDF: HTTP ${response.status}`);
-      return { success: false, error: `Failed to fetch receipt: HTTP ${response.status}` };
+      return {
+        success: false,
+        code: response.status === 404 ? 'RECEIPT_NOT_FOUND' : 'UPSTREAM_UNAVAILABLE',
+        statusCode: response.status === 404 ? 404 : 502,
+        error: `Failed to fetch CBE Birr receipt: HTTP ${response.status}`,
+      };
     }
 
     // Parse the PDF
@@ -67,17 +71,35 @@ export async function verifyCBEBirr(
 
     if (!receiptData) {
       logger.error('[CBEBirr] Failed to parse receipt data from PDF');
-      return { success: false, error: 'Failed to parse receipt data from PDF' };
+      return {
+        success: false,
+        code: 'RECEIPT_NOT_FOUND',
+        statusCode: 404,
+        error: 'CBE Birr receipt not found or invalid receipt/phone combination.',
+      };
     }
 
     logger.info('[CBEBirr] Successfully parsed receipt data:', receiptData);
     return receiptData;
 
-  } catch (error) {
+  } catch (error: any) {
+    const status = error?.response?.status;
     logger.error('[CBEBirr] Error during verification:', error);
+    if (status === 404 || status === 400) {
+      return {
+        success: false,
+        code: 'RECEIPT_NOT_FOUND',
+        statusCode: 404,
+        error: 'CBE Birr receipt not found for this receipt number and phone.',
+      };
+    }
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Unknown error occurred'
+      code: 'UPSTREAM_UNAVAILABLE',
+      statusCode: 502,
+      error: status
+        ? `CBE Birr server returned HTTP ${status}.`
+        : error instanceof Error ? `CBE Birr server unreachable: ${error.message}` : 'CBE Birr server unreachable.',
     };
   }
 }

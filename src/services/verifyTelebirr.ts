@@ -389,7 +389,11 @@ async function fetchFromPrimarySource(
         if (typeof rawHtml === 'string') {
             if (isCloudflareChallenge(rawHtml)) {
                 logger.warn(`Telebirr primary source returned Cloudflare challenge for: ${reference}`);
-                return null;
+                throw new TelebirrVerificationError(
+                    'Ethio Telecom returned a security challenge to this cloud server IP.',
+                    'CLOUDFLARE_CHALLENGE',
+                    'transport'
+                );
             }
             if (rawHtml.includes('This request is not correct') || rawHtml.includes('Request Not Found')) {
                 logger.info(`Telebirr receipt not found ('This request is not correct') for: ${reference}`);
@@ -405,24 +409,42 @@ async function fetchFromPrimarySource(
 
         return extractedData;
     } catch (error) {
+        if (error instanceof TelebirrVerificationError) {
+            throw error;
+        }
+
+        if (axios.isCancel(error) || (error as AxiosError).code === 'ERR_CANCELED') {
+            return null;
+        }
+
         // Enhanced error logging with request details
         const errorMessage = error instanceof Error ? error.message : "Unknown error";
-        const errorStack = error instanceof Error ? error.stack : undefined;
 
         // Check if it's an Axios error to safely access response properties
         const axiosError = error as AxiosError;
+        const status = axiosError.response?.status;
         const responseDetails = axiosError.response ? {
-            status: axiosError.response.status,
+            status,
             statusText: axiosError.response.statusText
         } : {};
 
+        if (status === 404) {
+            logger.info(`Telebirr receipt not found (HTTP 404) for: ${reference}`);
+            return null;
+        }
+
         logger.error('Error fetching Telebirr receipt from primary source.', {
             error: errorMessage,
-            stack: errorStack,
             ...responseDetails
         });
 
-        return null;
+        throw new TelebirrVerificationError(
+            status
+                ? `Ethio Telecom receipt portal returned HTTP ${status} (upstream error or geo-block).`
+                : 'Could not reach Ethio Telecom receipt portal (connection timed out or geo-blocked).',
+            errorMessage,
+            'transport'
+        );
     }
 }
 
@@ -1038,15 +1060,22 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
     const hedgeDelayMs = positiveInteger(process.env.TELEBIRR_PRIMARY_HEDGE_MS, 800);
     const primaryController = new AbortController();
     let primaryDone = false;
+    let primaryTransportError: TelebirrVerificationError | null = null;
+    let primaryConfirmedMissing = false;
 
     const primaryPromise = (async (): Promise<TelebirrReceipt | null> => {
         try {
             logger.info('Attempting primary Telebirr verification.');
             const res = await fetchFromPrimarySource(cleanRef, primaryUrl, { signal: primaryController.signal });
             primaryDone = true;
-            return (res && isValidReceipt(res)) ? res : null;
-        } catch {
+            if (res && isValidReceipt(res)) return res;
+            primaryConfirmedMissing = true;
+            return null;
+        } catch (err) {
             primaryDone = true;
+            if (err instanceof TelebirrVerificationError && err.kind === 'transport') {
+                primaryTransportError = err;
+            }
             return null;
         }
     })();
@@ -1064,15 +1093,33 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
         return initial;
     }
 
-    // If primary returned null quickly (e.g. invalid receipt / 404):
+    // If primary confirmed missing (no transport error), return null immediately
+    if (primaryDone && primaryConfirmedMissing) {
+        logger.info('Primary verification confirmed receipt does not exist.');
+        return null;
+    }
+
+    // If primary failed quickly with transport error, fall back to relay pool
     if (primaryDone) {
-        logger.info('Primary verification returned no receipt; falling back to relay pool.');
+        logger.info('Primary verification failed with transport error; falling back to relay pool.');
         return verifyWithTelebirrProxyPool(cleanRef, proxyDescriptors, process.env);
     }
 
     // Primary is still in flight (slow upstream) - start fallback proxy pool concurrently!
     logger.info(`Primary verification still in flight after ${hedgeDelayMs}ms; launching hedged fallback relays.`);
-    const poolPromise = verifyWithTelebirrProxyPool(cleanRef, proxyDescriptors, process.env).catch(() => null);
+    let poolTransportError: TelebirrVerificationError | null = null;
+    let poolConfirmedMissing = false;
+    const poolPromise = verifyWithTelebirrProxyPool(cleanRef, proxyDescriptors, process.env)
+        .then(res => {
+            if (!res) poolConfirmedMissing = true;
+            return res;
+        })
+        .catch(err => {
+            if (err instanceof TelebirrVerificationError && err.kind === 'transport') {
+                poolTransportError = err;
+            }
+            return null;
+        });
 
     const winner = await Promise.race([
         primaryPromise.then(res => res ? { source: 'primary' as const, res } : null),
@@ -1100,7 +1147,11 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
         return primaryFinal;
     }
 
-    logger.error('All Telebirr verification methods failed.');
+    if (!primaryConfirmedMissing && !poolConfirmedMissing && (poolTransportError || primaryTransportError)) {
+        throw (poolTransportError || primaryTransportError)!;
+    }
+
+    logger.error('All Telebirr verification methods failed or receipt not found.');
     return null;
 }
 

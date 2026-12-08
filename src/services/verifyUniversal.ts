@@ -99,11 +99,17 @@ function toFailedProviderResult(
 ): SmartVerifyResult | null {
   if (!result || typeof result !== 'object') return null;
 
-  const maybeFailure = result as { success?: boolean; error?: string; statusCode?: number };
+  const maybeFailure = result as {
+    success?: boolean;
+    error?: string;
+    code?: string;
+    statusCode?: number;
+  };
   if (maybeFailure.success !== false) return null;
 
   return {
     success: false,
+    code: maybeFailure.code || 'VERIFICATION_FAILED',
     error: maybeFailure.error ?? 'Verification failed.',
     httpStatus: maybeFailure.statusCode ?? 422,
     provider,
@@ -200,6 +206,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
   if (!hasKnownStructuredFormat) {
     return {
       success: false,
+      code: 'INVALID_REFERENCE',
       error: 'Invalid reference length or format for automatic sorting.',
       httpStatus: 400,
     };
@@ -432,6 +439,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         if (!isTestRef && forcedProvider === 'TELEBIRR' && !isValidTelebirrRef(trimmedRef)) {
           return {
             success: false,
+            code: 'INVALID_REFERENCE',
             error: 'Invalid Telebirr reference format.',
             httpStatus: 400,
             provider: 'TELEBIRR',
@@ -442,10 +450,10 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         if (!result) {
           return {
             success: false,
-            error: 'Receipt not found or upstream Ethio Telecom receipt portal is geo-blocked from this server.',
+            code: 'RECEIPT_NOT_FOUND',
+            error: 'Telebirr receipt not found. Please check the transaction number and try again.',
             httpStatus: 404,
             provider: 'TELEBIRR',
-            clientBounce: buildTelebirrBounceInstructions(trimmedRef),
           };
         }
         return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'TELEBIRR' }, trimmedRef, cacheKeySuffix);
@@ -454,23 +462,27 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
 
     return {
       success: false,
+      code: 'INVALID_REFERENCE',
       error: 'The provided reference does not match any recognised provider format.',
       httpStatus: 400,
     };
   } catch (err: any) {
     logger.error('💥 runSmartVerify failed:', err);
     if (err.name === 'TelebirrVerificationError') {
+      const isTransport = err.kind === 'transport';
       return {
         success: false,
+        code: isTransport ? 'GEO_BLOCKED' : 'RECEIPT_NOT_FOUND',
         error: err.message,
         details: err.details,
-        httpStatus: 502,
+        httpStatus: isTransport ? 502 : 404,
         provider: 'TELEBIRR',
-        clientBounce: trimmedRef ? buildTelebirrBounceInstructions(trimmedRef) : undefined,
+        ...(isTransport && trimmedRef ? { clientBounce: buildTelebirrBounceInstructions(trimmedRef) } : {}),
       };
     }
     return {
       success: false,
+      code: 'UPSTREAM_UNAVAILABLE',
       error: err instanceof Error ? err.message : 'Unknown error during verification.',
       httpStatus: 500,
     };

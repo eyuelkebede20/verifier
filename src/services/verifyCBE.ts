@@ -15,6 +15,7 @@ export interface VerifyResult {
     reference?: string;
     reason?: string | null;
     error?: string;
+    code?: string;
     statusCode?: number;
 }
 
@@ -75,6 +76,27 @@ export async function verifyCBELegacy(
         logger.info('✅ Direct fetch success, parsing PDF');
         return await parseCBEReceipt(response.data);
     } catch (directErr: any) {
+        const status = directErr?.response?.status;
+        if (status === 404 || status === 400 || status === 500) {
+            logger.info(`CBE legacy receipt not found (HTTP ${status}) for: ${reference}`);
+            return {
+                success: false,
+                code: 'RECEIPT_NOT_FOUND',
+                statusCode: 404,
+                error: 'CBE receipt not found. Check that the FT reference and 8-digit receiver account suffix are correct.',
+            };
+        }
+
+        if (process.env.ENABLE_CBE_PUPPETEER_FALLBACK !== 'true') {
+            logger.warn(`⚠️ Direct CBE legacy fetch failed (no Puppeteer fallback): ${directErr.message}`);
+            return {
+                success: false,
+                code: 'UPSTREAM_UNAVAILABLE',
+                statusCode: status && status >= 500 ? status : 502,
+                error: 'CBE legacy receipt server is temporarily unavailable or timed out.',
+            };
+        }
+
         logger.warn('⚠️ Direct fetch failed, falling back to Puppeteer:', directErr.message);
 
         let browser: any;
@@ -164,20 +186,17 @@ export async function verifyCBENew(token: string): Promise<VerifyResult> {
 
             logger.warn(`⚠️ New CBE verification attempt ${attempt}/${maxRetries} failed: ${err.message}`);
 
-            if (statusCode === 404) {
+            if (statusCode === 404 || statusCode === 400) {
                 return {
                     success: false,
-                    error: 'Invalid or expired CBE receipt token.',
+                    code: 'RECEIPT_NOT_FOUND',
+                    error: 'CBE receipt not found. Invalid or expired receipt token.',
                     statusCode: 404
                 };
             }
 
             if (!isRetryable || isLastAttempt) {
-                return {
-                    success: false,
-                    error: 'CBE receipt service is temporarily unavailable. Please try again.',
-                    statusCode: 502
-                };
+                break;
             }
 
             await new Promise(resolve => setTimeout(resolve, Math.min(600, 200 * Math.pow(2, attempt - 1))));
@@ -234,6 +253,7 @@ export async function verifyCBENew(token: string): Promise<VerifyResult> {
 
     return {
         success: false,
+        code: 'UPSTREAM_UNAVAILABLE',
         error: 'CBE receipt service is temporarily unavailable. Please try again.',
         statusCode: 502
     };
@@ -251,7 +271,8 @@ export async function verifyCBE(reference: string, accountSuffix?: string): Prom
     if (!accountSuffix?.trim()) {
         return {
             success: false,
-            error: 'Missing accountSuffix for legacy CBE verification.',
+            code: 'INVALID_REFERENCE',
+            error: 'Missing accountSuffix (8 digits) for legacy CBE verification.',
             statusCode: 400
         };
     }

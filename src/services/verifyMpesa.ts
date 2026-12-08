@@ -1,7 +1,6 @@
 import axios from 'axios';
 import { sharedHttpsAgent } from '../utils/httpClient';
 import pdf from 'pdf-parse';
-import https from 'https';
 import logger from '../utils/logger';
 
 export interface MpesaVerifyResult {
@@ -17,6 +16,8 @@ export interface MpesaVerifyResult {
     serviceFee?: number;
     vat?: number;
     error?: string;
+    code?: string;
+    statusCode?: number;
 }
 
 function titleCase(str: string): string {
@@ -70,7 +71,9 @@ export async function verifyMpesa(
         if (!data) {
              return {
                 success: false,
-                error: `Failed to fetch M-Pesa receipt from both primary and fallback sources.`
+                code: 'UPSTREAM_UNAVAILABLE',
+                statusCode: 502,
+                error: `Safaricom M-Pesa receipt server is temporarily unreachable or timed out.`
             };
         }
 
@@ -87,6 +90,8 @@ export async function verifyMpesa(
                 logger.error(`❌ Failed to convert/parse base64 PDF: ${err.message}`);
                 return {
                     success: false,
+                    code: 'PARSE_FAILED',
+                    statusCode: 422,
                     error: `Failed to process PDF data: ${err.message}`
                 };
             }
@@ -94,7 +99,9 @@ export async function verifyMpesa(
             logger.warn(`⚠️ M-Pesa returned unsuccessful code or missing data: ${JSON.stringify(data)}`);
             return {
                 success: false,
-                error: `API Error: ${data.responseDescription || 'Unknown error'}`
+                code: 'RECEIPT_NOT_FOUND',
+                statusCode: 404,
+                error: `M-Pesa receipt not found: ${data.responseDescription || 'Invalid transaction reference'}`
             };
         }
 
@@ -102,7 +109,9 @@ export async function verifyMpesa(
         logger.error(`❌ M-Pesa verification failed: ${error.message}`);
         return {
             success: false,
-            error: `Request failed: ${error.message}`
+            code: 'UPSTREAM_UNAVAILABLE',
+            statusCode: 502,
+            error: `Safaricom M-Pesa server request failed: ${error.message}`
         };
     }
 }
@@ -114,13 +123,6 @@ async function parseMpesaReceipt(buffer: Buffer | ArrayBuffer): Promise<MpesaVer
         const rawText = parsed.text.replace(/\s+/g, ' ').trim();
 
         logger.info('📄 Parsing M-Pesa receipt text');
-        logger.debug(`📝 Raw PDF text length: ${rawText.length} characters`);
-
-        // Log preview for debugging
-        const textPreview = rawText.length > 1000
-            ? `${rawText.substring(0, 500)}...${rawText.substring(rawText.length - 500)}`
-            : rawText;
-        logger.debug(`🔍 PDF text preview: ${textPreview}`);
 
         const payerNameMatch = rawText.match(/PAYER NAME\s+(.*?)\s+(?:PAYER PHONE|00\d+|Addis Ababa|\+251|የከፋይ ስም)/i);
         let payerName = payerNameMatch ? payerNameMatch[1].trim() : undefined;
@@ -189,6 +191,8 @@ async function parseMpesaReceipt(buffer: Buffer | ArrayBuffer): Promise<MpesaVer
         logger.error(`❌ Error parsing PDF buffer: ${err.message}`);
         return {
             success: false,
+            code: 'PARSE_FAILED',
+            statusCode: 422,
             error: `Failed to parse PDF content: ${err.message}`
         };
     }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
+import axios from 'axios';
 import {
   extractTelebirrRefFromText,
   getOcrReferenceVariants,
@@ -235,6 +236,11 @@ test('Agent Skill: exposes valid frontmatter and discovery manifest', () => {
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('POST /verify'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('POST /identify'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('clientBounce'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('MerchantVerificationSettings'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('isDirectedToMerchantAccount'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('logAndCountReceiptScan'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('describeTransactionTime'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('RECEIPT_NOT_FOUND'));
 
   const manifest = getSkillIndexManifest('https://verifier.senaycreatives.com');
   assert.equal(manifest.skills.length, 1);
@@ -242,4 +248,65 @@ test('Agent Skill: exposes valid frontmatter and discovery manifest', () => {
     manifest.skills[0].url,
     'https://verifier.senaycreatives.com/.well-known/skills/senay-verifier/SKILL.md'
   );
+});
+
+test('Error Handling: distinguishes Telebirr NOT_FOUND vs GEO_BLOCKED and invalid inputs', async (t) => {
+  const prevProxies = process.env.FALLBACK_PROXIES;
+  const prevSkip = process.env.SKIP_PRIMARY_VERIFICATION;
+  delete process.env.FALLBACK_PROXIES;
+  delete process.env.SKIP_PRIMARY_VERIFICATION;
+
+  try {
+    // 1. Wrong transaction number (e.g. edited last char of DL768S2IVE -> DL768S2IVF)
+    // Ethio Telecom returns 200 OK "This request is not correct" -> RECEIPT_NOT_FOUND, NO clientBounce
+    const mockGet = t.mock.method(axios, 'get', async () => ({
+      status: 200,
+      data: '<html><body>This request is not correct</body></html>',
+    }));
+
+    const notFoundRes = await runSmartVerify({ reference: 'DL768S2IVF' });
+    assert.equal(notFoundRes.success, false);
+    assert.equal(notFoundRes.code, 'RECEIPT_NOT_FOUND');
+    assert.equal(notFoundRes.httpStatus, 404);
+    assert.equal(notFoundRes.provider, 'TELEBIRR');
+    assert.equal(notFoundRes.clientBounce, undefined);
+    mockGet.mock.restore();
+
+    // 2. Upstream geo-block / Cloudflare challenge -> GEO_BLOCKED (502) WITH clientBounce
+    const mockCf = t.mock.method(axios, 'get', async () => ({
+      status: 200,
+      data: '<html><title>Just a moment...</title><div class="cf-browser-verification"></div></html>',
+    }));
+
+    const geoBlockedRes = await runSmartVerify({ reference: 'DL768S2IVE' });
+    assert.equal(geoBlockedRes.success, false);
+    assert.equal(geoBlockedRes.code, 'GEO_BLOCKED');
+    assert.equal(geoBlockedRes.httpStatus, 502);
+    assert.equal(geoBlockedRes.provider, 'TELEBIRR');
+    assert.equal(geoBlockedRes.clientBounce?.required, true);
+    mockCf.mock.restore();
+
+    // 3. Upstream network timeout -> GEO_BLOCKED (502) WITH clientBounce
+    const mockTimeout = t.mock.method(axios, 'get', async () => {
+      const err: any = new Error('timeout of 3200ms exceeded');
+      err.code = 'ECONNABORTED';
+      throw err;
+    });
+
+    const timeoutRes = await runSmartVerify({ reference: 'DL768S2IVE' });
+    assert.equal(timeoutRes.success, false);
+    assert.equal(timeoutRes.code, 'GEO_BLOCKED');
+    assert.equal(timeoutRes.httpStatus, 502);
+    assert.equal(timeoutRes.clientBounce?.required, true);
+    mockTimeout.mock.restore();
+
+    // 4. Invalid length (e.g. DL768S2IVEe = 11 chars) -> INVALID_REFERENCE (400)
+    const badLenRes = await runSmartVerify({ reference: 'DL768S2IVEe' });
+    assert.equal(badLenRes.success, false);
+    assert.equal(badLenRes.code, 'INVALID_REFERENCE');
+    assert.equal(badLenRes.httpStatus, 400);
+  } finally {
+    if (prevProxies !== undefined) process.env.FALLBACK_PROXIES = prevProxies;
+    if (prevSkip !== undefined) process.env.SKIP_PRIMARY_VERIFICATION = prevSkip;
+  }
 });

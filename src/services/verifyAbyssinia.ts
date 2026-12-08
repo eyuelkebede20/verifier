@@ -56,6 +56,7 @@ export async function verifyAbyssinia(reference: string, suffix?: string): Promi
         if (!resolvedSuffix || !/^\d{5}$/.test(resolvedSuffix)) {
             return {
                 success: false,
+                code: 'INVALID_REFERENCE',
                 error: 'Bank of Abyssinia requires a 5-digit account suffix (or a valid BoA slip URL / encrypted QR payload).',
                 statusCode: 400,
             };
@@ -84,22 +85,22 @@ export async function verifyAbyssinia(reference: string, suffix?: string): Promi
 
             if (!jsonData || !jsonData.header || !jsonData.body || !Array.isArray(jsonData.body)) {
                 logger.error('❌ Invalid response structure from Abyssinia API');
-                return { success: false, error: 'Invalid response structure from Abyssinia API' };
+                return { success: false, code: 'UPSTREAM_UNAVAILABLE', statusCode: 502, error: 'Invalid response structure from Bank of Abyssinia API' };
             }
 
             if (jsonData.header.status !== 'success') {
                 logger.error(`❌ API returned error status: ${jsonData.header.status}`);
-                return { success: false, error: `API returned error status: ${jsonData.header.status}` };
+                return { success: false, code: 'RECEIPT_NOT_FOUND', statusCode: 404, error: `Bank of Abyssinia receipt not found (${jsonData.header.status})` };
             }
 
             if (jsonData.body.length === 0) {
                 logger.error('❌ No transaction data found in response body');
-                return { success: false, error: 'No transaction data found in response body' };
+                return { success: false, code: 'RECEIPT_NOT_FOUND', statusCode: 404, error: 'No transaction data found on Bank of Abyssinia records' };
             }
 
             const transactionData = jsonData.body[0];
             if (transactionData["Payer's Name"] === 'Invalid reference number') {
-                return { success: false, error: 'Invalid reference number on Bank of Abyssinia records' };
+                return { success: false, code: 'RECEIPT_NOT_FOUND', statusCode: 404, error: 'Invalid reference number or suffix on Bank of Abyssinia records' };
             }
 
             const transferredAmountStr = transactionData['Transferred Amount'] || transactionData['Total Amount including VAT'] || '';
@@ -141,13 +142,22 @@ export async function verifyAbyssinia(reference: string, suffix?: string): Promi
         return primaryResult;
     } catch (error) {
         if (error instanceof AxiosError) {
+            const status = error.response?.status;
             logger.error(`❌ HTTP Error fetching Abyssinia receipt: ${error.message}`);
-            if (error.response) {
-                logger.error(`📊 Response status: ${error.response.status}`);
+            if (status === 404 || status === 400) {
+                return { success: false, code: 'RECEIPT_NOT_FOUND', statusCode: 404, error: 'Bank of Abyssinia receipt not found.' };
             }
+            return {
+                success: false,
+                code: 'UPSTREAM_UNAVAILABLE',
+                statusCode: 502,
+                error: status
+                    ? `Bank of Abyssinia server returned HTTP ${status}.`
+                    : 'Could not reach Bank of Abyssinia server (connection timed out or unreachable).',
+            };
         } else {
             logger.error(`❌ Unexpected error in verifyAbyssinia:`, error);
         }
-        return { success: false, error: 'Failed to verify Abyssinia transaction' };
+        return { success: false, code: 'UPSTREAM_UNAVAILABLE', statusCode: 502, error: 'Failed to verify Bank of Abyssinia transaction.' };
     }
 }
