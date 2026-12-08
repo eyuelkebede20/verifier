@@ -27,13 +27,13 @@ import receiptCache from './utils/receiptCache';
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Resolve public assets directory (supports local dev and cPanel layout)
+// Resolve public assets directory (prefer parent ../public for live repo & app/public on cPanel)
 const candidatePublicPaths = [
-  path.join(__dirname, 'public'),
   path.join(__dirname, '..', 'public'),
+  path.join(__dirname, 'public'),
   path.resolve(__dirname, '..', '..', 'public'),
 ];
-const publicDir = candidatePublicPaths.find((p) => fs.existsSync(p)) || path.join(__dirname, 'public');
+const publicDir = candidatePublicPaths.find((p) => fs.existsSync(p)) || path.join(__dirname, '..', 'public');
 
 // Global Middleware
 app.use(cors());
@@ -106,6 +106,16 @@ app.get('/.well-known/skills/index.json', (req: Request, res: Response) => {
   const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.get('host') || 'verifier.senaycreatives.com';
   res.json(getSkillIndexManifest(`${protocol}://${host}`));
+});
+
+app.get('/sdk/senay-browser.js', (_req: Request, res: Response) => {
+  const sdkPath = path.join(publicDir, 'sdk', 'senay-browser.js');
+  if (fs.existsSync(sdkPath)) {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.sendFile(sdkPath);
+    return;
+  }
+  res.status(404).type('text/plain').send('Browser SDK not found.');
 });
 
 // 2. Root / Landing Page (HTML for browsers, JSON for API clients)
@@ -203,7 +213,8 @@ app.post('/api/public-identify', (req: Request, res: Response): void => {
 });
 
 app.post('/api/public-verify', async (req: Request, res: Response): Promise<void> => {
-  const { reference, bank, suffix, phoneNumber, accountSuffix, html, qrPayload, ocrText } = req.body;
+  const { reference, bank, suffix, phoneNumber, accountSuffix, html, text, receiptText, qrPayload, ocrText } = req.body;
+  const bouncedContent = [html, text, receiptText].find((v) => typeof v === 'string' && v.trim().length > 0);
   let resolvedInputRef = typeof reference === 'string' ? reference.trim() : '';
   let resolvedSuffix = (suffix || accountSuffix || '').trim();
   let resolvedPhone = (phoneNumber || '').trim();
@@ -217,7 +228,7 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     }
   }
 
-  if (!resolvedInputRef && !(typeof html === 'string' && html.trim().length > 0)) {
+  if (!resolvedInputRef && !bouncedContent) {
     res.status(400).json({ success: false, error: 'Please enter a transaction reference or receipt ID.' });
     return;
   }
@@ -285,8 +296,16 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     };
 
     if (selectedBank === 'telebirr') {
-      if (html && typeof html === 'string' && html.trim().length > 0) {
-        if (isCloudflareChallenge(html)) {
+      if (bouncedContent) {
+        if (/This request is not correct|Request Not Found/i.test(bouncedContent)) {
+          throwVerificationError({
+            message: 'Ethio Telecom reported "This request is not correct" — transaction number not found.',
+            code: 'RECEIPT_NOT_FOUND',
+            statusCode: 404,
+            provider: 'telebirr',
+          });
+        }
+        if (isCloudflareChallenge(bouncedContent)) {
           throwVerificationError({
             message: 'Provided HTML is a Cloudflare security challenge rather than a Telebirr receipt.',
             code: 'GEO_BLOCKED',
@@ -295,12 +314,12 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
             clientBounce: trimmedRef ? buildTelebirrBounceInstructions(trimmedRef) : undefined,
           });
         }
-        const parsed = scrapeTelebirrReceipt(html);
+        const parsed = scrapeTelebirrReceipt(bouncedContent);
         if (parsed && isValidReceipt(parsed)) {
           resultData = parsed;
         } else {
           throwVerificationError({
-            message: 'Could not parse valid Telebirr receipt from provided HTML.',
+            message: 'Could not parse valid Telebirr receipt from provided HTML or receipt text.',
             code: 'PARSE_FAILED',
             statusCode: 422,
             provider: 'telebirr',
@@ -412,7 +431,7 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
         reference: trimmedRef || undefined,
         suffix: resolvedSuffix || undefined,
         phoneNumber: resolvedPhone || undefined,
-        html: typeof html === 'string' ? html : undefined,
+        html: bouncedContent,
         qrPayload: typeof qrPayload === 'string' ? qrPayload : undefined,
         ocrText: typeof ocrText === 'string' ? ocrText : undefined,
       });
@@ -487,7 +506,10 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
       raw: resultData,
     };
 
-    receiptCache.set(selectedBank, trimmedRef, responsePayload, cacheKeySuffix);
+    // Do not poison server verification cache with unauthenticated client-bounced public HTML
+    if (!bouncedContent) {
+      receiptCache.set(selectedBank, trimmedRef, responsePayload, cacheKeySuffix);
+    }
     res.json(responsePayload);
   } catch (err: any) {
     logger.warn(`Public verification failed: ${err.message}`);
@@ -520,6 +542,8 @@ app.post('/verify', async (req: Request, res: Response): Promise<void> => {
     suffix,
     phoneNumber,
     html,
+    text,
+    receiptText,
     qrPayload,
     ocrText,
     provider,
@@ -528,9 +552,10 @@ app.post('/verify', async (req: Request, res: Response): Promise<void> => {
     expectedReceiverAccount,
     expectedReceiverName,
   } = req.body || {};
+  const bouncedContent = [html, text, receiptText].find((v) => typeof v === 'string' && v.trim().length > 0);
 
-  if (!reference && !qrPayload && !ocrText && !html) {
-    res.status(400).json({ success: false, error: 'Missing reference, qrPayload, ocrText, or receipt html.' });
+  if (!reference && !qrPayload && !ocrText && !bouncedContent) {
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference, qrPayload, ocrText, or receipt html/text.' });
     return;
   }
 
@@ -568,7 +593,7 @@ app.post('/verify', async (req: Request, res: Response): Promise<void> => {
       reference: refStr || undefined,
       suffix,
       phoneNumber,
-      html,
+      html: bouncedContent,
       qrPayload,
       ocrText,
       provider,
@@ -602,18 +627,27 @@ app.post('/verify', async (req: Request, res: Response): Promise<void> => {
 
 // 6. Provider-specific Endpoints (Authenticated APIs)
 app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> => {
-  const { reference, html, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body || {};
-  if (!reference && !html) {
-    res.status(400).json({ success: false, error: 'Missing reference or html.' });
+  const { reference, html, text, receiptText, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body || {};
+  const bouncedContent = [html, text, receiptText].find((v) => typeof v === 'string' && v.trim().length > 0);
+  if (!reference && !bouncedContent) {
+    res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference or html/text.' });
     return;
   }
 
   const cleanRef = typeof reference === 'string' ? reference.trim() : '';
   const assertions = { expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName };
 
-  // Client bounce: parse client-fetched raw HTML
-  if (html && typeof html === 'string' && html.trim().length > 0) {
-    if (isCloudflareChallenge(html)) {
+  // Client bounce: parse client-fetched raw HTML or browser-copied receipt text
+  if (bouncedContent) {
+    if (/This request is not correct|Request Not Found/i.test(bouncedContent)) {
+      res.status(404).json({
+        success: false,
+        code: 'RECEIPT_NOT_FOUND',
+        error: 'Ethio Telecom reported "This request is not correct" — receipt not found.',
+      });
+      return;
+    }
+    if (isCloudflareChallenge(bouncedContent)) {
       res.status(422).json({
         success: false,
         code: 'CLOUDFLARE_CHALLENGE',
@@ -623,7 +657,7 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const parsed = scrapeTelebirrReceipt(html);
+    const parsed = scrapeTelebirrReceipt(bouncedContent);
     if (parsed && isValidReceipt(parsed)) {
       const check = assertReceiptMatchesExpectations(parsed, 'telebirr', assertions);
       if (!check.passed) {
@@ -634,10 +668,10 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
       if (refKey) {
         receiptCache.set('telebirr', refKey, parsed);
       }
-      res.json({ success: true, data: parsed, source: 'client_bounce' });
+      res.json({ success: true, data: parsed, details: { source: 'client_bounce' }, source: 'client_bounce' });
       return;
     }
-    res.status(400).json({ success: false, error: 'Could not extract valid Telebirr receipt from provided HTML.' });
+    res.status(422).json({ success: false, code: 'PARSE_FAILED', error: 'Could not extract valid Telebirr receipt from provided HTML or receipt text.' });
     return;
   }
 

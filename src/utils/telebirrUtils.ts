@@ -405,6 +405,25 @@ function extractPairsFromPlainText(text: string): LabelValuePair[] {
           continue;
         }
       }
+
+      // Detect stacked 3-column table headers copied from mobile browsers (each <td> on its own line)
+      if (
+        r + 5 < rows.length &&
+        !hasDigit(cells) &&
+        rows[r + 1].length === 1 && !hasDigit(rows[r + 1]) &&
+        rows[r + 2].length === 1 && !hasDigit(rows[r + 2]) &&
+        rows[r + 3].length === 1 && hasDigit(rows[r + 3]) &&
+        rows[r + 4].length === 1 && hasDigit(rows[r + 4]) &&
+        rows[r + 5].length === 1 && hasDigit(rows[r + 5]) &&
+        /invoice|receipt|payment|settled|date|amount|የክፍያ|የተከፈለው/i.test(cells[0] + ' ' + rows[r + 1][0] + ' ' + rows[r + 2][0])
+      ) {
+        pairs.push({ label: cells[0], value: rows[r + 3][0] });
+        pairs.push({ label: rows[r + 1][0], value: rows[r + 4][0] });
+        pairs.push({ label: rows[r + 2][0], value: rows[r + 5][0] });
+        r += 5;
+        continue;
+      }
+
       if (r + 1 < rows.length && rows[r + 1].length === 1) {
         pairs.push({ label: cells[0], value: rows[r + 1][0] });
         r++;

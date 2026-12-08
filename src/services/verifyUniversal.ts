@@ -24,7 +24,7 @@ import { identifyReceiptInput } from './receiptIdentifier';
 import logger from '../utils/logger';
 import { extractLegacyCbeUrlData, isNewCbeReference } from '../utils/cbeReference';
 import { decryptBoaQr, extractBoaSlipData } from '../utils/boaQr';
-import { isValidTelebirrRef } from '../utils/telebirrUtils';
+import { isValidTelebirrRef, isCloudflareChallenge } from '../utils/telebirrUtils';
 import { assertReceiptMatchesExpectations, type ReceiptAssertionInput } from '../utils/paymentMatch';
 import receiptCache from '../utils/receiptCache';
 
@@ -33,6 +33,8 @@ export interface SmartVerifyInput extends ReceiptAssertionInput {
   suffix?: string;
   phoneNumber?: string;
   html?: string;
+  text?: string;
+  receiptText?: string;
   qrPayload?: string;
   ocrText?: string;
   provider?: string;
@@ -57,6 +59,11 @@ export interface ClientBounceInstructions {
   targetUrl: string;
   method: 'GET';
   bounceEndpoint: string;
+  corsBlockedInBrowser: boolean;
+  browserSdkUrl: string;
+  browserStrategies: ('ethiopian_relay_proxy' | 'popup_copy_paste' | 'screenshot_ocr')[];
+  nativeStrategies: ('direct_http_fetch_and_bounce' | 'mlkit_ocr')[];
+  note: string;
   payloadTemplate: {
     reference: string;
     html: string;
@@ -86,9 +93,15 @@ export function buildTelebirrBounceInstructions(reference: string): ClientBounce
     targetUrl: `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`,
     method: 'GET',
     bounceEndpoint: '/verify-telebirr',
+    corsBlockedInBrowser: true,
+    browserSdkUrl: '/sdk/senay-browser.js',
+    browserStrategies: ['ethiopian_relay_proxy', 'popup_copy_paste', 'screenshot_ocr'],
+    nativeStrategies: ['direct_http_fetch_and_bounce', 'mlkit_ocr'],
+    note:
+      'Native mobile/server apps in Ethiopia can GET targetUrl directly and POST { reference, html } to bounceEndpoint. Standard browsers cannot fetch ethiotelecom.et directly due to CORS; use an Ethiopian relay proxy (FALLBACK_PROXIES) or SenayVerifierBrowser popup/OCR flow.',
     payloadTemplate: {
       reference: cleanRef,
-      html: '<RAW_HTML_FROM_DEVICE_FETCH>',
+      html: '<RAW_HTML_OR_COPIED_RECEIPT_TEXT>',
     },
   };
 }
@@ -117,16 +130,20 @@ function toFailedProviderResult(
 }
 
 export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVerifyResult> {
-  let trimmedRef = (input.reference || '').trim();
-  let suffix = input.suffix?.trim();
-  let phoneNumber = input.phoneNumber?.trim();
-  let forcedProvider = input.provider?.trim().toUpperCase() as SmartVerifyProvider | undefined;
+  const rawContent = [input.html, input.text, input.receiptText].find(
+    (v) => typeof v === 'string' && v.trim().length > 0
+  );
+  const normalizedInput = rawContent && !input.html ? { ...input, html: rawContent } : input;
+  let trimmedRef = (normalizedInput.reference || '').trim();
+  let suffix = normalizedInput.suffix?.trim();
+  let phoneNumber = normalizedInput.phoneNumber?.trim();
+  let forcedProvider = normalizedInput.provider?.trim().toUpperCase() as SmartVerifyProvider | undefined;
 
   // ── 0. On-Device QR / OCR Payload Identification ───────────────────────────
-  if (input.qrPayload || input.ocrText) {
+  if (normalizedInput.qrPayload || normalizedInput.ocrText) {
     const idRes = identifyReceiptInput({
-      qrPayload: input.qrPayload,
-      ocrText: input.ocrText,
+      qrPayload: normalizedInput.qrPayload,
+      ocrText: normalizedInput.ocrText,
       text: trimmedRef,
     });
     if (idRes.success && idRes.reference) {
@@ -139,9 +156,18 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
     }
   }
 
-  // ── 0B. Client-bounced Telebirr HTML without explicit reference ────────────
-  if (!trimmedRef && input.html && typeof input.html === 'string' && input.html.trim().length > 0) {
-    const parsed = scrapeTelebirrReceipt(input.html);
+  // ── 0B. Client-bounced Telebirr HTML / copied receipt text without explicit reference ─
+  if (!trimmedRef && normalizedInput.html && typeof normalizedInput.html === 'string' && normalizedInput.html.trim().length > 0) {
+    if (/This request is not correct|Request Not Found/i.test(normalizedInput.html)) {
+      return {
+        success: false,
+        code: 'RECEIPT_NOT_FOUND',
+        error: 'Ethio Telecom reported "This request is not correct" — receipt not found.',
+        httpStatus: 404,
+        provider: 'TELEBIRR',
+      };
+    }
+    const parsed = scrapeTelebirrReceipt(normalizedInput.html);
     if (parsed && isValidReceipt(parsed) && parsed.receiptNo) {
       trimmedRef = parsed.receiptNo;
       forcedProvider = 'TELEBIRR';
@@ -215,7 +241,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
   try {
     const cacheKeySuffix = suffix || phoneNumber;
     const cached = receiptCache.get<SmartVerifyResult>('universal', trimmedRef, cacheKeySuffix);
-    if (cached && !input.html) {
+    if (cached && !normalizedInput.html) {
       logger.info(`⚡ Cache HIT for reference: ${trimmedRef}`);
       const assertionCheck =
         cached.provider && cached.data
@@ -244,7 +270,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
 
     // ── Awash Bank (URL, -token-counter, or explicit AWASH) ───────────────────
     if (forcedProvider === 'AWASH' || isAwashToken) {
-      const result = await verifyAwash(trimmedRef, input.html);
+      const result = await verifyAwash(trimmedRef, normalizedInput.html);
       const failure = toFailedProviderResult('AWASH', result);
       if (failure) return failure;
       return finalizeSuccess(
@@ -253,7 +279,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
           data: result,
           httpStatus: 200,
           provider: 'AWASH',
-          details: input.html ? { source: 'client_bounce' } : undefined,
+          details: normalizedInput.html ? { source: 'client_bounce' } : undefined,
         },
         trimmedRef,
         cacheKeySuffix
@@ -290,7 +316,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
           provider: 'DASHEN',
         };
       }
-      const result = await verifyDashen(dashenUrlRef || trimmedRef, input.html);
+      const result = await verifyDashen(dashenUrlRef || trimmedRef, normalizedInput.html);
       const failure = toFailedProviderResult('DASHEN', result);
       if (failure) return failure;
       return finalizeSuccess(
@@ -299,7 +325,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
           data: result,
           httpStatus: 200,
           provider: 'DASHEN',
-          details: input.html ? { source: 'client_bounce' } : undefined,
+          details: normalizedInput.html ? { source: 'client_bounce' } : undefined,
         },
         trimmedRef,
         cacheKeySuffix
@@ -416,10 +442,29 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE_BIRR' }, trimmedRef, cacheKeySuffix);
       } else {
         // Telebirr client bounce first
-        if (input.html && typeof input.html === 'string' && input.html.trim().length > 0) {
-          const parsed = scrapeTelebirrReceipt(input.html);
+        if (normalizedInput.html && typeof normalizedInput.html === 'string' && normalizedInput.html.trim().length > 0) {
+          if (/This request is not correct|Request Not Found/i.test(normalizedInput.html)) {
+            return {
+              success: false,
+              code: 'RECEIPT_NOT_FOUND',
+              error: 'Ethio Telecom reported "This request is not correct" — receipt not found.',
+              httpStatus: 404,
+              provider: 'TELEBIRR',
+            };
+          }
+          if (isCloudflareChallenge(normalizedInput.html)) {
+            return {
+              success: false,
+              code: 'GEO_BLOCKED',
+              error: 'Provided HTML is a Cloudflare challenge page rather than a Telebirr receipt.',
+              httpStatus: 422,
+              provider: 'TELEBIRR',
+              ...(trimmedRef ? { clientBounce: buildTelebirrBounceInstructions(trimmedRef) } : {}),
+            };
+          }
+          const parsed = scrapeTelebirrReceipt(normalizedInput.html);
           if (parsed && isValidReceipt(parsed)) {
-            logger.info('Successfully parsed Telebirr receipt from client bounce HTML.');
+            logger.info('Successfully parsed Telebirr receipt from client bounce HTML/text.');
             return finalizeSuccess(
               {
                 success: true,

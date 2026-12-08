@@ -284,6 +284,8 @@ test('Error Handling: distinguishes Telebirr NOT_FOUND vs GEO_BLOCKED and invali
     assert.equal(geoBlockedRes.httpStatus, 502);
     assert.equal(geoBlockedRes.provider, 'TELEBIRR');
     assert.equal(geoBlockedRes.clientBounce?.required, true);
+    assert.equal(geoBlockedRes.clientBounce?.corsBlockedInBrowser, true);
+    assert.equal(geoBlockedRes.clientBounce?.browserSdkUrl, '/sdk/senay-browser.js');
     mockCf.mock.restore();
 
     // 3. Upstream network timeout -> GEO_BLOCKED (502) WITH clientBounce
@@ -311,7 +313,7 @@ test('Error Handling: distinguishes Telebirr NOT_FOUND vs GEO_BLOCKED and invali
   }
 });
 
-test('Telebirr Utils: parses browser-copied plain text and rejects not-found text', () => {
+test('Telebirr Utils: parses browser-copied plain text and rejects not-found text', async () => {
   const plainCopiedText = [
     'የከፋይ ስም/Payer Name\thailegeberiale demewoze kebede',
     'የገንዘብ ተቀባይ ስም/Credited Party name\tEyuel Kebede Zegeye',
@@ -333,6 +335,35 @@ test('Telebirr Utils: parses browser-copied plain text and rejects not-found tex
   assert.equal(parsed.receiverName, 'Eyuel Kebede Zegeye');
   assert.equal(parsed.receiverAccount, '2519****6260');
   assert.equal(parsed.paymentDate, '07-12-2026 15:10:11');
+
+  // Mobile stacked single-line table copy format
+  const stackedMobileText = [
+    'የከፋይ ስም/Payer Name',
+    'Abebe Kebede',
+    'የክፍያው ሁኔታ/transaction status',
+    'Completed',
+    'Invoice No.',
+    'Payment date',
+    'Settled Amount',
+    'DL768S2IVE',
+    '07-12-2026 15:10:11',
+    '350 Birr',
+  ].join('\n');
+
+  const stackedParsed = parseOfficialTelebirrHtml(stackedMobileText);
+  assert.equal(stackedParsed.reference, 'DL768S2IVE');
+  assert.equal(stackedParsed.amount, 350);
+  assert.equal(stackedParsed.payerName, 'Abebe Kebede');
+  assert.equal(stackedParsed.status, 'Completed');
+
+  // runSmartVerify accepts copied receipt text via text/receiptText as well as html
+  const smartTextBounce = await runSmartVerify({
+    reference: 'DL768S2IVE',
+    text: stackedMobileText,
+    expectedAmount: 350,
+  });
+  assert.equal(smartTextBounce.success, true);
+  assert.equal(smartTextBounce.provider, 'TELEBIRR');
 
   const notFound = parseOfficialTelebirrHtml('This request is not correct');
   assert.equal(notFound.reference, null);

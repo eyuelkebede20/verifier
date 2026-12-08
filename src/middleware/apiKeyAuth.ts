@@ -33,14 +33,21 @@ function getAllowedKeys(): Set<string> {
 }
 
 export const apiKeyAuth = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  // 1. Allow public health, root, admin UI & APIs, static assets, skill docs, and public web verify endpoints
+  // Always permit CORS preflight requests
+  if (req.method === 'OPTIONS') {
+    return next();
+  }
+
+  // 1. Allow public health, root, admin UI & APIs, static assets, SDK, skill docs, and public web verify endpoints
   if (
     req.path === '/' ||
     req.path === '/health' ||
+    req.path === '/api' ||
     req.path === '/api/public-verify' ||
     req.path === '/api/public-identify' ||
     req.path === '/SKILL.md' ||
     req.path === '/api/skill' ||
+    req.path.startsWith('/sdk/') ||
     req.path.startsWith('/.well-known/skills') ||
     req.path === '/admin' ||
     req.path.startsWith('/admin/') ||

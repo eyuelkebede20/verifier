@@ -11,6 +11,8 @@ const router = Router();
 interface VerifyTelebirrRequestBody {
     reference?: string;
     html?: string;
+    text?: string;
+    receiptText?: string;
     expectedAmount?: number;
     amountTolerance?: number;
     expectedReceiverAccount?: string;
@@ -20,10 +22,11 @@ interface VerifyTelebirrRequestBody {
 router.post<{}, {}, VerifyTelebirrRequestBody>(
     '/',
     async (req: Request<{}, {}, VerifyTelebirrRequestBody>, res: Response): Promise<void> => {
-        const { reference, html, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body;
+        const { reference, html, text, receiptText, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body;
+        const bouncedPayload = [html, text, receiptText].find((v) => typeof v === 'string' && v.trim().length > 0);
 
-        if (!reference && !html) {
-            res.status(400).json({ success: false, error: 'Missing reference or html.' });
+        if (!reference && !bouncedPayload) {
+            res.status(400).json({ success: false, code: 'INVALID_REFERENCE', error: 'Missing reference or html/text.' });
             return;
         }
 
@@ -31,6 +34,7 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
         if (cleanRef && (cleanRef.length < 6 || !/^[A-Za-z0-9_-]{6,32}$/.test(cleanRef))) {
             res.status(400).json({
                 success: false,
+                code: 'INVALID_REFERENCE',
                 error: 'Invalid Telebirr reference format. Must be an alphanumeric code (e.g. DJR1DSXKZH or TB...).'
             });
             return;
@@ -38,9 +42,17 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
 
         const assertions = { expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName };
 
-        // Fast path 1: Instant parse if client-provided HTML is present
-        if (html && typeof html === 'string' && html.trim().length > 0) {
-            if (isCloudflareChallenge(html)) {
+        // Fast path 1: Instant parse if client-provided HTML/copied receipt text is present
+        if (bouncedPayload) {
+            if (/This request is not correct|Request Not Found/i.test(bouncedPayload)) {
+                res.status(404).json({
+                    success: false,
+                    code: 'RECEIPT_NOT_FOUND',
+                    error: 'Ethio Telecom reported "This request is not correct" — receipt not found.',
+                });
+                return;
+            }
+            if (isCloudflareChallenge(bouncedPayload)) {
                 res.status(422).json({
                     success: false,
                     code: 'CLOUDFLARE_CHALLENGE',
@@ -50,7 +62,7 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
                 return;
             }
             try {
-                const parsed = scrapeTelebirrReceipt(html);
+                const parsed = scrapeTelebirrReceipt(bouncedPayload);
                 if (parsed && isValidReceipt(parsed)) {
                     const check = assertReceiptMatchesExpectations(parsed, 'telebirr', assertions);
                     if (!check.passed) {
@@ -58,7 +70,7 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
                         return;
                     }
                     const refKey = cleanRef || parsed.receiptNo;
-                    logger.info(`⚡ Telebirr parsed instantly from provided HTML for: ${refKey}`);
+                    logger.info(`⚡ Telebirr parsed instantly from provided HTML/text for: ${refKey}`);
                     if (refKey) receiptCache.set('telebirr', refKey, parsed);
                     res.json({
                         success: true,
@@ -68,10 +80,10 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
                     return;
                 }
             } catch (err: any) {
-                logger.warn('Failed parsing provided Telebirr HTML; falling back to upstream inquiry.', { error: err.message });
+                logger.warn('Failed parsing provided Telebirr HTML/text; falling back to upstream inquiry.', { error: err.message });
             }
             if (!cleanRef) {
-                res.status(400).json({ success: false, error: 'Could not extract valid Telebirr receipt from provided HTML.' });
+                res.status(422).json({ success: false, code: 'PARSE_FAILED', error: 'Could not extract valid Telebirr receipt from provided HTML or receipt text.' });
                 return;
             }
         }

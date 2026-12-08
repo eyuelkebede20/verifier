@@ -2516,9 +2516,9 @@
         <li><code>POST /verify-mpesa</code> — Safaricom M-Pesa</li>
       </ul>
 
-      <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #34D399; margin-bottom: 6px;">AI Agent Skill &amp; Client-Bounce SDK</h4>
+      <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #34D399; margin-bottom: 6px;">AI Agent Skill &amp; Browser / Mobile SDK</h4>
       <p style="color: var(--color-ink-soft); font-size: 0.84rem; line-height: 1.5;">
-        Integrating with React Native ML Kit, Flutter, Web, or an AI coding agent? Read the <a href="/SKILL.md" target="_blank" style="color: #34D399; text-decoration: underline;">Senay Verifier Agent Skill (SKILL.md)</a> or discovery manifest at <a href="/.well-known/skills/index.json" target="_blank" style="color: #90B0FF; text-decoration: underline;">/.well-known/skills/index.json</a>.
+        Integrating into a web browser (React/Vue/HTML), React Native ML Kit, Flutter, or AI coding agent? Use <a href="/sdk/senay-browser.js" target="_blank" style="color: #90B0FF; text-decoration: underline;">/sdk/senay-browser.js</a> for CORS-safe browser verification, or read the <a href="/SKILL.md" target="_blank" style="color: #34D399; text-decoration: underline;">Agent Skill (SKILL.md)</a> and manifest at <a href="/.well-known/skills/index.json" target="_blank" style="color: #90B0FF; text-decoration: underline;">/.well-known/skills/index.json</a>.
       </p>
     </div>
   </div>
@@ -2968,6 +2968,23 @@
           const colonIdx = c[0].indexOf(':');
           if (colonIdx > 1 && colonIdx < c[0].length - 1) {
             pairs.push({ label: c[0].slice(0, colonIdx).trim(), value: c[0].slice(colonIdx + 1).trim() });
+          } else if (
+            i + 5 < rows.length &&
+            !/\d/.test(c[0]) &&
+            rows[i + 1].length === 1 && !/\d/.test(rows[i + 1][0]) &&
+            rows[i + 2].length === 1 && !/\d/.test(rows[i + 2][0]) &&
+            rows[i + 3].length === 1 && /\d/.test(rows[i + 3][0]) &&
+            rows[i + 4].length === 1 && /\d/.test(rows[i + 4][0]) &&
+            rows[i + 5].length === 1 && /\d/.test(rows[i + 5][0]) &&
+            /invoice|receipt|payment|settled|date|amount|የክፍያ|የተከፈለው/i.test(c[0] + ' ' + rows[i + 1][0] + ' ' + rows[i + 2][0])
+          ) {
+            pairs.push({ label: c[0], value: rows[i + 3][0] });
+            pairs.push({ label: rows[i + 1][0], value: rows[i + 4][0] });
+            pairs.push({ label: rows[i + 2][0], value: rows[i + 5][0] });
+            i += 5;
+          } else if (i + 1 < rows.length && rows[i + 1].length === 1) {
+            pairs.push({ label: c[0], value: rows[i + 1][0] });
+            i++;
           }
         }
       }
@@ -3080,6 +3097,24 @@
     // ─────────────────────────────────────────────────────────────────────────
     let currentLocalReceiptRef = '';
     let currentLocalReceiptUrl = '';
+    let localFrameLoadTimer = null;
+    let localTabFocusHandler = null;
+    let localModalPasteHandler = null;
+
+    function normalizeTelebirrRefClient(raw) {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const receiptUrlMatch = s.match(/transactioninfo\.ethiotelecom\.et\/receipt\/([A-Za-z0-9_-]+)/i)
+        || s.match(/\/receipt\/([A-Za-z0-9_-]+)/i);
+      if (receiptUrlMatch && receiptUrlMatch[1]) {
+        return receiptUrlMatch[1].trim();
+      }
+      const tokenMatch = s.match(/\b((?:D|C|TB)[A-Za-z0-9]{7,13}|\d{10,18})\b/i);
+      if (tokenMatch && tokenMatch[1]) {
+        return tokenMatch[1].trim();
+      }
+      return s;
+    }
 
     function isUkServerModeActive() {
       const toggle = document.getElementById('ukServerToggle');
@@ -3147,9 +3182,31 @@
       }
     }
 
+    function updateLocalFrameStatus(state, text) {
+      const badge = document.getElementById('localReceiptFrameStatus');
+      const fallback = document.getElementById('localReceiptFrameFallback');
+      if (badge) {
+        badge.textContent = text;
+        if (state === 'loaded') {
+          badge.style.color = '#34D399';
+        } else if (state === 'warn') {
+          badge.style.color = '#FBBF24';
+        } else {
+          badge.style.color = '#90B0FF';
+        }
+      }
+      if (fallback) {
+        fallback.style.display = state === 'warn' ? 'flex' : 'none';
+      }
+    }
+
     function openLocalCaptureModal(ref, url) {
-      currentLocalReceiptRef = ref;
-      currentLocalReceiptUrl = url || `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(ref)}`;
+      const normalizedRef = normalizeTelebirrRefClient(ref);
+      currentLocalReceiptRef = normalizedRef || String(ref || '').trim();
+      currentLocalReceiptUrl =
+        (url && /^https:\/\/transactioninfo\.ethiotelecom\.et\/receipt\/[A-Za-z0-9_-]+$/i.test(url))
+          ? url
+          : `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(currentLocalReceiptRef)}`;
 
       const modal = document.getElementById('localCaptureModal');
       if (modal) modal.style.display = 'flex';
@@ -3159,12 +3216,52 @@
       const area = document.getElementById('localCaptureText');
       if (area) area.value = '';
 
-      // Load live Ethio Telecom receipt inside embedded iframe (bypasses UK datacenter geoblock using user's Ethiopian IP)
+      // Clear any previous frame watchdog & listeners
+      if (localFrameLoadTimer) {
+        clearTimeout(localFrameLoadTimer);
+        localFrameLoadTimer = null;
+      }
+      if (localTabFocusHandler) {
+        window.removeEventListener('focus', localTabFocusHandler);
+        localTabFocusHandler = null;
+      }
+      if (localModalPasteHandler && modal) {
+        modal.removeEventListener('paste', localModalPasteHandler);
+        localModalPasteHandler = null;
+      }
+
+      // Load live Ethio Telecom receipt inside embedded iframe with no-referrer and watchdog popup fallback
       const frame = document.getElementById('localReceiptFrame');
       const frameWrap = document.getElementById('localReceiptFrameWrap');
       if (frame && frameWrap) {
-        frame.src = currentLocalReceiptUrl;
+        updateLocalFrameStatus('loading', '⏳ Connecting directly to transactioninfo.ethiotelecom.et on your IP...');
+        frame.onload = () => {
+          if (!currentLocalReceiptRef) return;
+          if (localFrameLoadTimer) {
+            clearTimeout(localFrameLoadTimer);
+            localFrameLoadTimer = null;
+          }
+          updateLocalFrameStatus(
+            'loaded',
+            '✅ Ethio Telecom frame responded. If blank/rate-limited (504), tap Open Popup Window.'
+          );
+        };
+        frame.onerror = () => {
+          if (localFrameLoadTimer) {
+            clearTimeout(localFrameLoadTimer);
+            localFrameLoadTimer = null;
+          }
+          updateLocalFrameStatus('warn', '⚠️ Embedded frame blocked or timed out — use Open Popup Window.');
+        };
         frameWrap.style.display = 'block';
+        frame.src = currentLocalReceiptUrl;
+
+        localFrameLoadTimer = setTimeout(() => {
+          updateLocalFrameStatus(
+            'warn',
+            '⚠️ Frame is taking too long (Ethio Telecom 504/rate-limit or browser frame block). Use Popup Window below.'
+          );
+        }, 7000);
       }
 
       const reopenBtn = document.getElementById('btnReopenReceipt');
@@ -3178,37 +3275,83 @@
         pasteBtn.style.animation = 'pulse-glow 1.8s infinite';
       }
 
-      // Responsive human touch: When user switches back to this tab, check clipboard
-      const handleTabFocus = async () => {
-        window.removeEventListener('focus', handleTabFocus);
+      // Auto-check clipboard when cashier returns from popup/new tab
+      localTabFocusHandler = async () => {
         try {
           if (navigator.clipboard && navigator.clipboard.readText) {
             const clip = await navigator.clipboard.readText();
-            if (clip && (clip.includes('Settled Amount') || clip.includes('የተከፈለው') || clip.includes('receipttable'))) {
-              if (area && !area.value) {
-                area.value = clip;
-                showToast('📋 Copied receipt detected! Tap Audit & Verify.');
-              }
+            const parsedCheck = parseTelebirrClientSideDetailed(clip);
+            if (parsedCheck.ok || parsedCheck.reason === 'RECEIPT_NOT_FOUND') {
+              if (area && !area.value) area.value = clip;
+              await completeLocalCaptureVerification(clip);
             }
           }
         } catch (e) {}
       };
-      window.addEventListener('focus', handleTabFocus);
+      window.addEventListener('focus', localTabFocusHandler);
+
+      // Allow Ctrl+V screenshot image paste right inside modal
+      localModalPasteHandler = (ev) => {
+        const items = ev.clipboardData?.items;
+        if (!items) return;
+        for (const item of items) {
+          if (item.type && item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) {
+              ev.preventDefault();
+              closeLocalCaptureModal();
+              openOcrModal();
+              if (typeof handleOcrFileSelect === 'function') {
+                handleOcrFileSelect({ target: { files: [file] } });
+              }
+              return;
+            }
+          }
+        }
+      };
+      if (modal) modal.addEventListener('paste', localModalPasteHandler);
     }
 
     function closeLocalCaptureModal() {
       const modal = document.getElementById('localCaptureModal');
       if (modal) modal.style.display = 'none';
+      if (localFrameLoadTimer) {
+        clearTimeout(localFrameLoadTimer);
+        localFrameLoadTimer = null;
+      }
+      if (localTabFocusHandler) {
+        window.removeEventListener('focus', localTabFocusHandler);
+        localTabFocusHandler = null;
+      }
+      if (localModalPasteHandler && modal) {
+        modal.removeEventListener('paste', localModalPasteHandler);
+        localModalPasteHandler = null;
+      }
+      currentLocalReceiptRef = '';
       const frame = document.getElementById('localReceiptFrame');
-      if (frame) frame.src = 'about:blank';
+      if (frame) {
+        frame.onload = null;
+        frame.onerror = null;
+        frame.src = 'about:blank';
+      }
       const pasteBtn = document.getElementById('btnLocalCapturePaste');
       if (pasteBtn) pasteBtn.style.animation = '';
       hideLocalCaptureError();
     }
 
+    function openReceiptPopup() {
+      if (currentLocalReceiptUrl) {
+        window.open(
+          currentLocalReceiptUrl,
+          'telebirrReceiptPopup',
+          'width=580,height=780,resizable=yes,scrollbars=yes'
+        );
+      }
+    }
+
     function reopenReceiptTab() {
       if (currentLocalReceiptUrl) {
-        window.open(currentLocalReceiptUrl, '_blank');
+        window.open(currentLocalReceiptUrl, '_blank', 'noopener');
       }
     }
 
@@ -3329,51 +3472,49 @@
     }
 
     async function handleLocalVerify(rawRef, suffix, phoneNumber) {
-      let cleanRef = rawRef;
-      const urlMatch = rawRef.match(/receipt\/([A-Za-z0-9_-]+)/);
-      if (urlMatch) {
-        cleanRef = urlMatch[1];
-      } else {
-        const tbMatch = rawRef.match(/\b(D[A-Za-z0-9]{9}|TB[A-Za-z0-9]+|\d{10,18})\b/i);
-        if (tbMatch && (currentBank === 'telebirr' || currentBank === 'universal')) {
-          cleanRef = tbMatch[1];
-        }
-      }
+      const cleanRef = normalizeTelebirrRefClient(rawRef);
+      const upperRef = cleanRef.toUpperCase();
+      const looksLikeTelebirrCode =
+        /^TB[A-Z0-9]{6,}$/i.test(cleanRef) ||
+        (/^[A-Z][A-Z0-9]{9}$/.test(upperRef) && /\d/.test(upperRef) && !upperRef.startsWith('FT') && !upperRef.startsWith('DB') && !upperRef.startsWith('CB')) ||
+        /^\d{10,18}$/.test(cleanRef) ||
+        /telebirr|ethiotelecom/i.test(rawRef);
 
-      const isTelebirr = currentBank === 'telebirr' || (currentBank === 'universal' && (/^D[A-Z0-9]{9}$/i.test(cleanRef) || /^TB/i.test(cleanRef) || /^\d{10,18}$/.test(cleanRef) || rawRef.toLowerCase().includes('telebirr')));
+      const isTelebirr = currentBank === 'telebirr' || (currentBank === 'universal' && looksLikeTelebirrCode);
 
       if (isTelebirr) {
         selectBank('telebirr');
         const receiptUrl = `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`;
 
-        // Step 1: Attempt direct on-device browser fetch (succeeds automatically in WebViews / Capacitor / CORS-open environments)
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 5000);
-          const directRes = await fetch(receiptUrl, { method: 'GET', mode: 'cors', signal: controller.signal });
-          clearTimeout(timer);
-          if (directRes.ok) {
-            const html = await directRes.text();
-            const detailed = parseTelebirrClientSideDetailed(html);
-            if (detailed.ok) {
-              lastVerifiedData = detailed.data;
-              showSuccess(detailed.data);
-              showToast('⚡ Verified directly from your Ethiopian device!');
-              fetch('/api/public-verify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ reference: cleanRef, bank: 'telebirr', html })
-              }).catch(() => {});
-              return;
+        // Only attempt silent direct fetch inside CORS-free native WebViews (Capacitor / Cordova / RN WebView).
+        // Standard browsers always enforce CORS on ethiotelecom.et AND burn Ethio Telecom's 5-request rate limit.
+        const isNativeShell = Boolean(window.Capacitor || window.ReactNativeWebView || window.cordova);
+        if (isNativeShell) {
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 4500);
+            const directRes = await fetch(receiptUrl, { method: 'GET', mode: 'cors', signal: controller.signal });
+            clearTimeout(timer);
+            if (directRes.ok) {
+              const html = await directRes.text();
+              const detailed = parseTelebirrClientSideDetailed(html);
+              if (detailed.ok) {
+                lastVerifiedData = detailed.data;
+                showSuccess(detailed.data);
+                showToast('⚡ Verified directly from your Ethiopian device!');
+                fetch('/api/public-verify', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ reference: cleanRef, bank: 'telebirr', html })
+                }).catch(() => {});
+                return;
+              }
+              if (detailed.reason === 'RECEIPT_NOT_FOUND') {
+                showError(detailed.message, cleanRef, { code: 'RECEIPT_NOT_FOUND', provider: 'telebirr' });
+                return;
+              }
             }
-            if (detailed.reason === 'RECEIPT_NOT_FOUND') {
-              showError(detailed.message, cleanRef, { code: 'RECEIPT_NOT_FOUND', provider: 'telebirr' });
-              return;
-            }
-          }
-        } catch (_) {
-          // Standard web browsers enforce CORS on transactioninfo.ethiotelecom.et (no Access-Control-Allow-Origin header).
-          // Fall back to live embedded iframe inside Local Capture Modal using the user's Ethiopian connection.
+          } catch (_) {}
         }
 
         openLocalCaptureModal(cleanRef, receiptUrl);
@@ -3576,7 +3717,8 @@
 
     function showError(msg, customRef, errorData) {
       const container = document.getElementById('resultContainer');
-      const cleanRef = (customRef || document.getElementById('refInput').value || '').trim();
+      const rawRef = (customRef || document.getElementById('refInput').value || '').trim();
+      const cleanRef = normalizeTelebirrRefClient(rawRef);
       const code = errorData?.code || '';
       const provider = (errorData?.provider || currentBank || '').toUpperCase();
       const hasBounce = Boolean(errorData?.clientBounce?.required) || code === 'GEO_BLOCKED';
@@ -4908,8 +5050,18 @@
         </div>
 
         <!-- Live Embedded Ethio Telecom Receipt Frame -->
-        <div id="localReceiptFrameWrap" style="display: none; margin-bottom: 12px; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; overflow: hidden; background: #fff;">
-          <iframe id="localReceiptFrame" title="Official Ethio Telecom Receipt" style="width: 100%; height: 220px; border: 0; display: block; background: #fff;"></iframe>
+        <div id="localReceiptFrameWrap" style="display: none; margin-bottom: 12px; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; overflow: hidden; background: #0B1220;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(255,255,255,0.08); flex-wrap: wrap;">
+            <span id="localReceiptFrameStatus" style="font-size: 0.72rem; font-weight: 600; color: #90B0FF;">⏳ Connecting directly to transactioninfo.ethiotelecom.et...</span>
+            <button type="button" onclick="openReceiptPopup()" style="background: rgba(37, 99, 235, 0.25); color: #BFDBFE; border: 1px solid rgba(59, 130, 246, 0.45); border-radius: 6px; padding: 4px 9px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">
+              🪟 Open Popup Window
+            </button>
+          </div>
+          <div id="localReceiptFrameFallback" style="display: none; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; background: rgba(245, 158, 11, 0.14); border-bottom: 1px solid rgba(245, 158, 11, 0.35); color: #FDE68A; font-size: 0.75rem; flex-wrap: wrap;">
+            <span>If the embedded receipt below is blank or blocked by your browser/network, open the clean popup window, press <code>Ctrl+A</code> → <code>Ctrl+C</code>, and return here.</span>
+            <button type="button" onclick="openReceiptPopup()" style="background: #2563EB; color: #fff; border: 0; border-radius: 6px; padding: 6px 11px; font-size: 0.75rem; font-weight: 700; cursor: pointer;">Open Official Popup →</button>
+          </div>
+          <iframe id="localReceiptFrame" title="Official Ethio Telecom Receipt" referrerpolicy="no-referrer" style="width: 100%; height: 290px; border: 0; display: block; background: #fff;"></iframe>
         </div>
 
         <div id="localCaptureError" style="display: none; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #FCA5A5; border-radius: 8px; padding: 10px 12px; font-size: 0.8rem; line-height: 1.4; margin-bottom: 12px;"></div>

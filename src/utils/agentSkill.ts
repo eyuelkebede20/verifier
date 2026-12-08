@@ -549,7 +549,26 @@ export async function verifyWithMerchantGuard(params: {
 
 ---
 
-## 5. Mobile Client-Bounce Snippets (React Native & Flutter)
+## 5. Browser & Mobile Client-Bounce SDKs
+
+### Web Browsers (Strict CORS-Safe Integration + Ethiopian Relay)
+\`transactioninfo.ethiotelecom.et\` does **not** return \`Access-Control-Allow-Origin\` headers and enforces \`X-RateLimit-Limit: 5\`. Standard browser \`fetch()\` calls directly to Ethio Telecom **always fail CORS**, and cross-origin \`<iframe>\` reads are blocked by browser Same-Origin Policy.
+
+Use **one** of these two supported web patterns:
+1. **Zero-Bounce Server Relay (Best for Production Web & Backend APIs)**: Run \`scripts/telebirr-relay.mjs\` on any Ethiopian host/VPS and configure \`FALLBACK_PROXIES\` on Senay Verifier. All \`POST /verify\` and \`POST /verify-telebirr\` API calls succeed automatically with \`200 OK\`.
+2. **CORS-Safe Browser Popup Bounce (\`/sdk/senay-browser.js\`)**: Never call \`fetch(clientBounce.targetUrl)\` in browser JS. Load \`https://verifier.senaycreatives.com/sdk/senay-browser.js\` and let \`SenayVerifierBrowser.verify(...)\` handle \`GEO_BLOCKED\` via popup + auto-clipboard bounce (\`POST /verify-telebirr\` also accepts copied plain receipt text in \`html\`, \`text\`, or \`receiptText\`).
+
+\`\`\`html
+<script src="https://verifier.senaycreatives.com/sdk/senay-browser.js"></script>
+<script>
+  const result = await SenayVerifierBrowser.verify({
+    baseUrl: 'https://verifier.senaycreatives.com',
+    endpoint: '/api/my-backend-verify-proxy', // Recommended: proxy through your backend so x-api-key stays server-side
+    reference: 'DL768S2IVE',
+    expectedAmount: 350,
+  });
+</script>
+\`\`\`
 
 ### React Native / Expo (Google ML Kit + Telebirr Client Bounce)
 \`\`\`ts
