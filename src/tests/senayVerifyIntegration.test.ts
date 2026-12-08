@@ -310,3 +310,31 @@ test('Error Handling: distinguishes Telebirr NOT_FOUND vs GEO_BLOCKED and invali
     if (prevSkip !== undefined) process.env.SKIP_PRIMARY_VERIFICATION = prevSkip;
   }
 });
+
+test('Telebirr Utils: parses browser-copied plain text and rejects not-found text', () => {
+  const plainCopiedText = [
+    'የከፋይ ስም/Payer Name\thailegeberiale demewoze kebede',
+    'የገንዘብ ተቀባይ ስም/Credited Party name\tEyuel Kebede Zegeye',
+    'የገንዘብ ተቀባይ ቴሌብር ቁ./Credited party account no\t2519****6260',
+    'የክፍያው ሁኔታ/transaction status\tCompleted',
+    'የክፍያ ቁጥር/Invoice No.\tየክፍያ ቀን/Payment date\tየተከፈለው መጠን/Settled Amount',
+    'DL768S2IVE\t07-12-2026 15:10:11\t350 Birr',
+    'የአገልግሎት ክፍያ/Service fee\t1.74 Birr',
+    'ጠቅላላ የተከፈለ/Total Paid Amount\t352 Birr',
+  ].join('\n');
+
+  const parsed = parseOfficialTelebirrHtml(plainCopiedText);
+  assert.equal(parsed.reference, 'DL768S2IVE');
+  assert.equal(parsed.amount, 350);
+  assert.equal(parsed.settledAmount, 350);
+  assert.equal(parsed.totalPaidAmount, 352);
+  assert.equal(parsed.serviceFee, 1.74);
+  assert.equal(parsed.payerName, 'hailegeberiale demewoze kebede');
+  assert.equal(parsed.receiverName, 'Eyuel Kebede Zegeye');
+  assert.equal(parsed.receiverAccount, '2519****6260');
+  assert.equal(parsed.paymentDate, '07-12-2026 15:10:11');
+
+  const notFound = parseOfficialTelebirrHtml('This request is not correct');
+  assert.equal(notFound.reference, null);
+  assert.equal(notFound.amount, null);
+});

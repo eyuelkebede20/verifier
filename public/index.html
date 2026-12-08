@@ -2893,26 +2893,63 @@
     // ─────────────────────────────────────────────────────────────────────────
     // Client-Side Telebirr Parser & Bounce Controller (Ported from SenayVerify)
     // ─────────────────────────────────────────────────────────────────────────
-    function parseTelebirrClientSide(raw) {
-      if (!raw || typeof raw !== 'string') return null;
-
-      // Reject Cloudflare challenge HTML
-      const lowerRaw = raw.toLowerCase();
-      if (!/telebirr|transaction\s*information|invoice\s*details|የቴሌብር|settled\s*amount/i.test(raw) &&
-          (lowerRaw.includes('cf-browser-verification') || lowerRaw.includes('cf_chl') || lowerRaw.includes('just a moment...'))) {
-        return null;
+    function parseTelebirrClientSideDetailed(raw) {
+      if (!raw || typeof raw !== 'string') {
+        return { ok: false, reason: 'EMPTY', message: 'Please paste the Telebirr receipt text or HTML.' };
       }
 
-      // Extract table label-value pairs (including multi-column header-above-value tables)
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return { ok: false, reason: 'EMPTY', message: 'Please paste the Telebirr receipt text or HTML.' };
+      }
+
+      if (/This request is not correct|Request Not Found/i.test(trimmed)) {
+        return {
+          ok: false,
+          reason: 'RECEIPT_NOT_FOUND',
+          message: 'Ethio Telecom reported "This request is not correct" — this transaction number does not exist.',
+        };
+      }
+
+      // Reject Cloudflare challenge HTML
+      const lowerRaw = trimmed.toLowerCase();
+      if (!/telebirr|transaction\s*information|invoice\s*details|የቴሌብር|settled\s*amount/i.test(trimmed) &&
+          (lowerRaw.includes('cf-browser-verification') || lowerRaw.includes('cf_chl') || lowerRaw.includes('just a moment...'))) {
+        return {
+          ok: false,
+          reason: 'CLOUDFLARE',
+          message: 'Pasted content is a security challenge page, not the Telebirr receipt.',
+        };
+      }
+
+      // Reject bare references or bare receipt URLs (prevents false "Confirmed" on a ref-only paste!)
+      if (/^(?:https?:\/\/transactioninfo\.ethiotelecom\.et\/receipt\/)?[A-Za-z0-9]{6,20}\/?$/i.test(trimmed)) {
+        return {
+          ok: false,
+          reason: 'BARE_REF',
+          message: 'You pasted only a reference or link. Please copy the receipt details from the official Ethio Telecom view above (Ctrl+A then Ctrl+C) or upload a screenshot.',
+        };
+      }
+
+      // 1. Extract label-value pairs from HTML <tr><td> OR browser-copied plain text
       const stripHtml = (s) => s.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
       const pairs = [];
-      const rowMatches = raw.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+      const rowMatches = trimmed.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
       const rows = [];
       for (const rHtml of rowMatches) {
         if (/<table\b/i.test(rHtml)) continue;
         const cells = (rHtml.match(/<(?:td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>/gi) || []).map(stripHtml).filter(Boolean);
         if (cells.length) rows.push(cells);
       }
+      if (rows.length === 0) {
+        // Browser-copied plain text fallback (tabs or 2+ spaces between columns)
+        const textLines = trimmed.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        for (const line of textLines) {
+          const cols = line.split(/\t+|\s{2,}/).map(c => c.trim()).filter(Boolean);
+          if (cols.length > 0) rows.push(cols);
+        }
+      }
+
       for (let i = 0; i < rows.length; i++) {
         const c = rows[i];
         if (c.length === 2) {
@@ -2927,10 +2964,25 @@
           } else {
             for (let j = 0; j < c.length - 1; j += 2) pairs.push({ label: c[j], value: c[j + 1] });
           }
+        } else if (c.length === 1) {
+          const colonIdx = c[0].indexOf(':');
+          if (colonIdx > 1 && colonIdx < c[0].length - 1) {
+            pairs.push({ label: c[0].slice(0, colonIdx).trim(), value: c[0].slice(colonIdx + 1).trim() });
+          }
         }
       }
 
-      const forbiddenFeeLabels = ['service fee', 'service charge', 'vat', 'tax', 'commission', 'የአገልግሎት ክፍያ', 'ተ.እ.ታ', 'ቫት'];
+      const findPair = (patterns) => {
+        for (const pat of patterns) {
+          for (const p of pairs) {
+            const lbl = p.label.toLowerCase();
+            if (lbl.includes(pat.toLowerCase()) || p.label.includes(pat)) return p.value;
+          }
+        }
+        return '';
+      };
+
+      const forbiddenFeeLabels = ['service fee', 'service charge', 'vat', 'tax', 'commission', 'excise', 'የአገልግሎት ክፍያ', 'ተ.እ.ታ', 'ቫት'];
       let pairAmountStr = '';
       for (const p of pairs) {
         const lbl = p.label.toLowerCase();
@@ -2941,64 +2993,86 @@
         }
       }
 
-      // Settled Amount extractor
-      const amountMatch = pairAmountStr ? [pairAmountStr, pairAmountStr] : (
-        raw.match(/የተከፈለው\s+መጠን\/Settled\s+Amount.*?<\/td>\s*<td[^>]*>\s*([\d,]+(?:\.\d+)?\s*Birr)/is)
-        || raw.match(/Settled\s+Amount.*?([\d,]+(?:\.\d+)?\s*Birr)/is)
-        || raw.match(/(?:Settled\s*Amount|የተከፈለው\s*መጠን)[:\s]+([\d,]+(?:\.\d+)?\s*(?:Birr|ETB)?)/i)
-      );
+      const smsAmtMatch = trimmed.match(/(?:received|transferred|paid)\s+(?:ETB|Birr)\s*([\d,]+(?:\.\d{1,2})?)/i);
+      const amountMatch = pairAmountStr
+        ? [pairAmountStr, pairAmountStr]
+        : (trimmed.match(/የተከፈለው\s+መጠን\/Settled\s+Amount.*?<\/td>\s*<td[^>]*>\s*([\d,]+(?:\.\d+)?\s*(?:Birr|ETB))/is)
+          || trimmed.match(/Settled\s+Amount[\s\S]{0,80}?([\d,]+(?:\.\d+)?\s*(?:Birr|ETB))/i)
+          || (smsAmtMatch ? [smsAmtMatch[1] + ' ETB', smsAmtMatch[1] + ' ETB'] : null));
 
-      // Receipt number extractor
-      const receiptMatch = raw.match(/<td[^>]*class="[^"]*receipttableTd[^"]*receipttableTd2[^"]*"[^>]*>\s*([A-Z0-9]+)\s*<\/td>/i)
-        || raw.match(/(?:Receipt\s*No|Invoice\s*No|Transaction\s*(?:No|Number)|ደረሰኝ\s*ቁጥር|የግብይት\s*ቁጥር)[:\s]+([A-Z0-9]{9,14})/i)
-        || raw.match(/\b((?:D|TB)[A-Z0-9]{8,12})\b/i);
+      const pairRef = findPair(['invoice no', 'receipt no', 'transaction number', 'transaction no', 'የክፍያ ቁጥር', 'የደረሰኝ ቁጥር']);
+      const receiptMatch = (pairRef && /[A-Z0-9]{8,14}/i.test(pairRef))
+        ? [pairRef, pairRef.match(/[A-Z0-9]{8,14}/i)[0]]
+        : (trimmed.match(/<td[^>]*class="[^"]*receipttableTd[^"]*receipttableTd2[^"]*"[^>]*>\s*([A-Z0-9]+)\s*<\/td>/i)
+          || trimmed.match(/(?:Receipt\s*No|Invoice\s*No|Transaction\s*(?:No|Number|ID)|ደረሰኝ\s*ቁጥር|የግብይት\s*ቁጥር)[:\s]+([A-Z0-9]{9,14})/i)
+          || trimmed.match(/\b((?:D|TB)[A-Z0-9]{8,12})\b/i));
 
-      // Date extractor (DD-MM-YYYY HH:MM:SS)
-      const dateMatch = raw.match(/(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})/);
+      const dateMatch = findPair(['payment date', 'transaction date', 'የክፍያ ቀን'])
+        ? [findPair(['payment date', 'transaction date', 'የክፍያ ቀን'])]
+        : trimmed.match(/(\d{2}[-/]\d{2}[-/]\d{4}\s+\d{2}:\d{2}:\d{2})/);
 
-      // Payer Name extractor
-      const payerMatch = raw.match(/የከፋይ\s*ስም\/Payer\s*Name.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)
-        || raw.match(/(?:Payer\s*Name|የከፋይ\s*ስም)[:\s]+([^\n\r<]+)/i);
+      const payerName = findPair(['payer name', 'የከፋይ ስም'])
+        || trimmed.match(/የከፋይ\s*ስም\/Payer\s*Name.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)?.[1]
+        || trimmed.match(/(?:Payer\s*Name|from|የከፋይ\s*ስም)[:\s]+([^\n\r<\t]+)/i)?.[1]
+        || '';
 
-      // Credited Party extractor
-      const receiverMatch = raw.match(/የገንዘብ\s*ተቀባይ\s*ስም\/Credited\s*Party\s*name.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)
-        || raw.match(/(?:Credited\s*Party|Receiver\s*Name|የገንዘብ\s*ተቀባይ)[:\s]+([^\n\r<]+)/i);
+      const receiverName = findPair(['credited party name', 'receiver name', 'የገንዘብ ተቀባይ ስም'])
+        || trimmed.match(/የገንዘብ\s*ተቀባይ\s*ስም\/Credited\s*Party\s*name.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)?.[1]
+        || trimmed.match(/(?:Credited\s*Party\s*name|Receiver\s*Name|የገንዘብ\s*ተቀባይ\s*ስም)[:\s]+([^\n\r<\t]+)/i)?.[1]
+        || '';
 
-      const receiverAccMatch = raw.match(/የገንዘብ\s*ተቀባይ\s*ቴሌብር\s*ቁ\.\/Credited\s*party\s*account\s*no.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i);
+      const receiverAccount = findPair(['credited party account no', 'receiver account', 'የገንዘብ ተቀባይ ቴሌብር ቁ.'])
+        || trimmed.match(/የገንዘብ\s*ተቀባይ\s*ቴሌብር\s*ቁ\.\/Credited\s*party\s*account\s*no.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)?.[1]
+        || '';
 
-      // Transaction Status extractor
-      const statusMatch = raw.match(/የክፍያው\s*ሁኔታ\/transaction\s*status.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)
-        || (/(?:Completed|Successful|ተጠናቀቀ|ተጠናቋል)/i.test(raw) ? ['Completed', 'Completed'] : null);
+      const statusVal = findPair(['transaction status', 'payment status', 'የክፍያው ሁኔታ'])
+        || trimmed.match(/የክፍያው\s*ሁኔታ\/transaction\s*status.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)?.[1]
+        || (/(?:Completed|Successful|ተጠናቀቀ|ተጠናቋል)/i.test(trimmed) ? 'Completed' : '');
 
       const amountStr = amountMatch ? amountMatch[1].replace(/<[^>]*>/g, '').trim() : '';
       const receiptNo = receiptMatch ? receiptMatch[1].trim().toUpperCase() : '';
+      const numAmount = parseFloat(amountStr.replace(/[^0-9.]/g, '')) || 0;
 
-      if (amountStr || receiptNo) {
-        const numAmount = parseFloat(amountStr.replace(/[^0-9.]/g, '')) || 0;
-        const refVal = receiptNo || document.getElementById('refInput').value.trim();
+      // Require real amount > 0 AND either receiptNo or payer/status evidence
+      if (numAmount <= 0 || (!receiptNo && !statusVal && !payerName)) {
         return {
+          ok: false,
+          reason: 'INCOMPLETE',
+          message: 'Could not extract settled amount and receipt details. Copy the full official Ethio Telecom receipt page (Ctrl+A, Ctrl+C) or upload a screenshot.',
+        };
+      }
+
+      const refVal = receiptNo || currentLocalReceiptRef || document.getElementById('refInput').value.trim();
+      return {
+        ok: true,
+        data: {
           success: true,
           provider: 'telebirr',
+          details: { source: 'client_bounce' },
           receipt: {
             reference: refVal,
-            status: statusMatch ? statusMatch[1].replace(/<[^>]*>/g, '').trim().toUpperCase() : 'COMPLETED',
+            status: (statusVal || 'COMPLETED').replace(/<[^>]*>/g, '').trim().toUpperCase(),
             amount: numAmount,
-            amountFormatted: amountStr || (numAmount ? numAmount.toFixed(2) + ' ETB' : 'Confirmed'),
-            payerName: payerMatch ? payerMatch[1].replace(/<[^>]*>/g, '').trim() : 'Customer (Verified)',
+            amountFormatted: amountStr || (numAmount.toFixed(2) + ' ETB'),
+            payerName: payerName ? payerName.replace(/<[^>]*>/g, '').trim() : 'Customer (Verified)',
             payerAccount: 'Telebirr Mobile Wallet',
-            receiverName: receiverMatch ? receiverMatch[1].replace(/<[^>]*>/g, '').trim() : 'Merchant Account',
-            receiverAccount: receiverAccMatch ? receiverAccMatch[1].replace(/<[^>]*>/g, '').trim() : 'Telebirr Credited Party',
-            paymentDate: dateMatch ? dateMatch[1] : new Date().toISOString(),
+            receiverName: receiverName ? receiverName.replace(/<[^>]*>/g, '').trim() : 'Merchant Account',
+            receiverAccount: receiverAccount ? receiverAccount.replace(/<[^>]*>/g, '').trim() : 'Telebirr Credited Party',
+            paymentDate: dateMatch ? dateMatch[0].trim() : new Date().toISOString(),
             reason: 'Telebirr P2P / Merchant Settlement'
           },
           raw: {
             receiptNo: refVal,
             amount: numAmount,
-            status: 'COMPLETED'
+            status: (statusVal || 'COMPLETED').trim()
           }
-        };
-      }
-      return null;
+        }
+      };
+    }
+
+    function parseTelebirrClientSide(raw) {
+      const res = parseTelebirrClientSideDetailed(raw);
+      return res.ok ? res.data : null;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -3056,6 +3130,23 @@
       }
     }
 
+    function showLocalCaptureError(message) {
+      const box = document.getElementById('localCaptureError');
+      if (box) {
+        box.textContent = message;
+        box.style.display = 'block';
+      }
+      showToast('⚠️ ' + message);
+    }
+
+    function hideLocalCaptureError() {
+      const box = document.getElementById('localCaptureError');
+      if (box) {
+        box.style.display = 'none';
+        box.textContent = '';
+      }
+    }
+
     function openLocalCaptureModal(ref, url) {
       currentLocalReceiptRef = ref;
       currentLocalReceiptUrl = url || `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(ref)}`;
@@ -3063,8 +3154,18 @@
       const modal = document.getElementById('localCaptureModal');
       if (modal) modal.style.display = 'flex';
 
+      hideLocalCaptureError();
+
       const area = document.getElementById('localCaptureText');
       if (area) area.value = '';
+
+      // Load live Ethio Telecom receipt inside embedded iframe (bypasses UK datacenter geoblock using user's Ethiopian IP)
+      const frame = document.getElementById('localReceiptFrame');
+      const frameWrap = document.getElementById('localReceiptFrameWrap');
+      if (frame && frameWrap) {
+        frame.src = currentLocalReceiptUrl;
+        frameWrap.style.display = 'block';
+      }
 
       const reopenBtn = document.getElementById('btnReopenReceipt');
       if (reopenBtn) {
@@ -3083,10 +3184,10 @@
         try {
           if (navigator.clipboard && navigator.clipboard.readText) {
             const clip = await navigator.clipboard.readText();
-            if (clip && (clip.includes('Settled Amount') || clip.includes('የተከፈለው') || clip.includes('receipttable') || clip.includes(ref))) {
+            if (clip && (clip.includes('Settled Amount') || clip.includes('የተከፈለው') || clip.includes('receipttable'))) {
               if (area && !area.value) {
                 area.value = clip;
-                showToast('📋 Copied receipt detected from phone! Tap Paste to verify.');
+                showToast('📋 Copied receipt detected! Tap Audit & Verify.');
               }
             }
           }
@@ -3098,8 +3199,11 @@
     function closeLocalCaptureModal() {
       const modal = document.getElementById('localCaptureModal');
       if (modal) modal.style.display = 'none';
+      const frame = document.getElementById('localReceiptFrame');
+      if (frame) frame.src = 'about:blank';
       const pasteBtn = document.getElementById('btnLocalCapturePaste');
       if (pasteBtn) pasteBtn.style.animation = '';
+      hideLocalCaptureError();
     }
 
     function reopenReceiptTab() {
@@ -3108,7 +3212,34 @@
       }
     }
 
+    async function completeLocalCaptureVerification(rawText) {
+      hideLocalCaptureError();
+      const detailed = parseTelebirrClientSideDetailed(rawText);
+      if (!detailed.ok) {
+        showLocalCaptureError(detailed.message);
+        return;
+      }
+
+      const parsed = detailed.data;
+      closeLocalCaptureModal();
+      lastVerifiedData = parsed;
+      selectBank('telebirr');
+      showSuccess(parsed);
+      showToast('⚡ Telebirr receipt parsed & verified locally on your device!');
+
+      const container = document.getElementById('resultContainer');
+      if (container) container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+      // Sync to backend for audit & telemetry
+      fetch('/api/public-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference: parsed.receipt.reference || currentLocalReceiptRef, bank: 'telebirr', html: rawText })
+      }).catch(() => {});
+    }
+
     async function pasteAndVerifyLocalCapture() {
+      hideLocalCaptureError();
       let text = '';
       try {
         if (navigator.clipboard && navigator.clipboard.readText) {
@@ -3124,65 +3255,27 @@
       }
 
       if (!text) {
-        showToast('⚠️ Clipboard is empty. Please copy the receipt from the opened tab or paste text in the box.');
+        showLocalCaptureError('Clipboard is empty. Copy the receipt from the live preview above (or Open in New Tab), then tap Paste again.');
         return;
       }
 
-      const parsed = parseTelebirrClientSide(text);
-      if (parsed) {
-        closeLocalCaptureModal();
-        lastVerifiedData = parsed;
-        selectBank('telebirr');
-        showSuccess(parsed);
-        showToast('⚡ Telebirr receipt parsed & verified locally on your device!');
-
-        const container = document.getElementById('resultContainer');
-        if (container) container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-
-        // Sync to backend for audit & telemetry
-        fetch('/api/public-verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reference: parsed.receipt.reference || currentLocalReceiptRef, bank: 'telebirr', html: text })
-        }).catch(() => {});
-      } else {
-        showToast('⚠️ Could not extract Telebirr receipt. Please make sure you copied the full page text or table.');
-      }
+      const area = document.getElementById('localCaptureText');
+      if (area && !area.value.trim()) area.value = text;
+      await completeLocalCaptureVerification(text);
     }
 
     function onLocalCaptureTextInput(val) {
-      if (!val) return;
-      if (val.includes('Settled Amount') || val.includes('የተከፈለው መጠን') || val.includes('receipttableTd')) {
-        submitLocalCaptureManual();
+      hideLocalCaptureError();
+      if (!val || val.length < 60) return;
+      if ((val.includes('Settled Amount') || val.includes('የተከፈለው መጠን')) && val.includes('Birr') && /Completed|Successful|ተጠናቋል/i.test(val)) {
+        completeLocalCaptureVerification(val);
       }
     }
 
-    function submitLocalCaptureManual() {
+    async function submitLocalCaptureManual() {
       const area = document.getElementById('localCaptureText');
       const text = area?.value?.trim() || '';
-      if (!text) {
-        showToast('⚠️ Please paste the receipt slip text or HTML first.');
-        return;
-      }
-      const parsed = parseTelebirrClientSide(text);
-      if (parsed) {
-        closeLocalCaptureModal();
-        lastVerifiedData = parsed;
-        selectBank('telebirr');
-        showSuccess(parsed);
-        showToast('✓ Telebirr receipt parsed & verified locally!');
-
-        const container = document.getElementById('resultContainer');
-        if (container) container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-
-        fetch('/api/public-verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reference: parsed.receipt.reference || currentLocalReceiptRef, bank: 'telebirr', html: text })
-        }).catch(() => {});
-      } else {
-        showToast('⚠️ Could not extract valid Telebirr settlement details from text.');
-      }
+      await completeLocalCaptureVerification(text);
     }
 
     function switchToLocalAndVerify(ref) {
@@ -3210,7 +3303,7 @@
       if (!reference) return;
 
       // Fast Path: If user pasted raw Telebirr HTML or structured receipt text directly into the box
-      if (reference.includes('Settled Amount') || reference.includes('የተከፈለው መጠን') || reference.includes('receipttableTd') || reference.includes('transactioninfo.ethiotelecom.et')) {
+      if (reference.includes('Settled Amount') || reference.includes('የተከፈለው መጠን') || reference.includes('receipttableTd')) {
         const clientParsed = parseTelebirrClientSide(reference);
         if (clientParsed) {
           lastVerifiedData = clientParsed;
@@ -3235,7 +3328,7 @@
       handleUkVerify(reference, suffix, phoneNumber);
     }
 
-    function handleLocalVerify(rawRef, suffix, phoneNumber) {
+    async function handleLocalVerify(rawRef, suffix, phoneNumber) {
       let cleanRef = rawRef;
       const urlMatch = rawRef.match(/receipt\/([A-Za-z0-9_-]+)/);
       if (urlMatch) {
@@ -3252,11 +3345,37 @@
       if (isTelebirr) {
         selectBank('telebirr');
         const receiptUrl = `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`;
+
+        // Step 1: Attempt direct on-device browser fetch (succeeds automatically in WebViews / Capacitor / CORS-open environments)
         try {
-          window.open(receiptUrl, '_blank');
-        } catch (err) {
-          console.warn('Popup blocked by browser:', err);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const directRes = await fetch(receiptUrl, { method: 'GET', mode: 'cors', signal: controller.signal });
+          clearTimeout(timer);
+          if (directRes.ok) {
+            const html = await directRes.text();
+            const detailed = parseTelebirrClientSideDetailed(html);
+            if (detailed.ok) {
+              lastVerifiedData = detailed.data;
+              showSuccess(detailed.data);
+              showToast('⚡ Verified directly from your Ethiopian device!');
+              fetch('/api/public-verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reference: cleanRef, bank: 'telebirr', html })
+              }).catch(() => {});
+              return;
+            }
+            if (detailed.reason === 'RECEIPT_NOT_FOUND') {
+              showError(detailed.message, cleanRef, { code: 'RECEIPT_NOT_FOUND', provider: 'telebirr' });
+              return;
+            }
+          }
+        } catch (_) {
+          // Standard web browsers enforce CORS on transactioninfo.ethiotelecom.et (no Access-Control-Allow-Origin header).
+          // Fall back to live embedded iframe inside Local Capture Modal using the user's Ethiopian connection.
         }
+
         openLocalCaptureModal(cleanRef, receiptUrl);
         return;
       }
@@ -3324,10 +3443,43 @@
       }
     }
 
+    function parseEthiopianDateClient(raw) {
+      if (!raw) return null;
+      const str = String(raw).trim();
+      const dmy = str.match(/^(\d{2})[-/](\d{2})[-/](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+      if (dmy) {
+        const [, dd, mm, yyyy, hh = '00', min = '00', ss = '00'] = dmy;
+        const d = new Date(`${yyyy}-${mm}-${dd}T${hh.padStart(2, '0')}:${min}:${ss}+03:00`);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      const d = new Date(str);
+      return isNaN(d.getTime()) ? null : d;
+    }
+
+    function formatRelativeTimeClient(d) {
+      if (!d) return '';
+      const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+      if (diffSec < 45) return 'just now';
+      if (diffSec < 3600) {
+        const mins = Math.max(1, Math.round(diffSec / 60));
+        return mins === 1 ? '1 minute ago' : `${mins} minutes ago`;
+      }
+      if (diffSec < 86400) {
+        const hrs = Math.round(diffSec / 3600);
+        return hrs === 1 ? '1 hour ago' : `${hrs} hours ago`;
+      }
+      const days = Math.round(diffSec / 86400);
+      return days === 1 ? 'yesterday' : `${days} days ago`;
+    }
+
     function showSuccess(data) {
       const r = data.receipt || {};
       const container = document.getElementById('resultContainer');
-      const dateStr = r.paymentDate ? new Date(r.paymentDate).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : 'Verified Live';
+      const parsedDate = parseEthiopianDateClient(r.paymentDate);
+      const relStr = formatRelativeTimeClient(parsedDate);
+      const dateStr = parsedDate
+        ? parsedDate.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) + (relStr ? ` (${relStr})` : '')
+        : (r.paymentDate || 'Verified Live');
       const providerKey = (data.provider || currentBank).toLowerCase();
 
       // Automatically select and highlight the verified bank tab
@@ -4732,48 +4884,60 @@
   </div>
   <!-- Local Device Verification & Capture Modal -->
   <div id="localCaptureModal" class="scanner-modal" onclick="if(event.target===this) closeLocalCaptureModal()">
-    <div class="scanner-card" style="max-width: 540px; text-align: left;">
+    <div class="scanner-card" style="max-width: 620px; text-align: left; max-height: 92vh; overflow-y: auto;">
       <div class="scanner-header" style="justify-content: space-between; align-items: center;">
         <div style="font-weight: 700; font-size: 0.98rem; color: #fff; display: flex; align-items: center; gap: 8px;">
           <span style="font-size: 1.15rem;">🇪🇹</span>
           <div>
-            <div>Local Device Verification</div>
-            <div style="font-size: 0.72rem; color: #34D399; font-weight: 600;">Ethio Telecom Geoblock Bypassed via Your Phone</div>
+            <div>Local Device Verification (Ethiopia Direct)</div>
+            <div style="font-size: 0.72rem; color: #34D399; font-weight: 600;">Loads Official Ethio Telecom Receipt Directly on Your Connection</div>
           </div>
         </div>
         <button type="button" class="ocr-cancel-btn" onclick="closeLocalCaptureModal()">✕ Close</button>
       </div>
 
-      <div style="padding: 20px;">
-        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 16px;">
-          <div style="font-size: 0.82rem; font-weight: 700; color: #34D399; margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
+      <div style="padding: 18px;">
+        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-sm); padding: 10px 12px; margin-bottom: 12px;">
+          <div style="font-size: 0.8rem; font-weight: 700; color: #34D399; margin-bottom: 3px; display: flex; align-items: center; gap: 6px;">
             <span class="routing-pulse-dot" style="background: #10B981;"></span>
-            Official Receipt Opened in Your Phone Tab / Popup
+            Live Ethio Telecom Receipt View (Loaded on Your IP)
           </div>
-          <p style="font-size: 0.78rem; color: #CBD5E1; margin: 0; line-height: 1.5;">
-            Copy the text from the Ethio Telecom receipt tab, then tap the button below. Your device parses and validates the settlement instantly!
+          <p style="font-size: 0.75rem; color: #CBD5E1; margin: 0; line-height: 1.45;">
+            Browsers block silent cross-site JS reads from <code>ethiotelecom.et</code> (CORS), so we render the official receipt directly below. Tap inside it, copy (<code>Ctrl+A</code> → <code>Ctrl+C</code>), and click <strong>1-Tap Paste &amp; Verify</strong>—or upload a screenshot.
           </p>
         </div>
 
-        <button type="button" class="btn-paste-large" id="btnLocalCapturePaste" onclick="pasteAndVerifyLocalCapture()" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; background: linear-gradient(135deg, #059669, #10B981); color: #fff; border: none; padding: 14px; border-radius: var(--radius-md); font-weight: 700; font-size: 0.95rem; cursor: pointer; box-shadow: 0 4px 20px rgba(16, 185, 129, 0.35); transition: all 0.2s ease; margin-bottom: 14px;">
-          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
-          <span>📋 1-Tap Paste from Clipboard & Verify</span>
-        </button>
-
-        <div style="position: relative; margin-bottom: 14px;">
-          <label style="display: block; font-size: 0.74rem; font-weight: 600; color: var(--color-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;">
-            Or paste receipt text / HTML directly:
-          </label>
-          <textarea id="localCaptureText" rows="4" placeholder="Paste Telebirr slip details, SMS, or page HTML here..." style="width: 100%; box-sizing: border-box; background: rgba(0, 0, 0, 0.5); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; color: #fff; padding: 10px; font-family: var(--font-mono); font-size: 0.78rem; resize: vertical;" oninput="onLocalCaptureTextInput(this.value)"></textarea>
+        <!-- Live Embedded Ethio Telecom Receipt Frame -->
+        <div id="localReceiptFrameWrap" style="display: none; margin-bottom: 12px; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; overflow: hidden; background: #fff;">
+          <iframe id="localReceiptFrame" title="Official Ethio Telecom Receipt" style="width: 100%; height: 220px; border: 0; display: block; background: #fff;"></iframe>
         </div>
 
-        <div style="display: flex; gap: 10px; justify-content: space-between; align-items: center; flex-wrap: wrap;">
-          <button type="button" class="tool-btn" id="btnReopenReceipt" onclick="reopenReceiptTab()" style="background: rgba(255, 255, 255, 0.06); color: #90B0FF; border: 1px solid rgba(255, 255, 255, 0.1); padding: 8px 12px; font-size: 0.78rem;">
-            🔗 Re-open Receipt Tab
-          </button>
+        <div id="localCaptureError" style="display: none; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #FCA5A5; border-radius: 8px; padding: 10px 12px; font-size: 0.8rem; line-height: 1.4; margin-bottom: 12px;"></div>
+
+        <button type="button" class="btn-paste-large" id="btnLocalCapturePaste" onclick="pasteAndVerifyLocalCapture()" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; background: linear-gradient(135deg, #059669, #10B981); color: #fff; border: none; padding: 12px; border-radius: var(--radius-md); font-weight: 700; font-size: 0.92rem; cursor: pointer; box-shadow: 0 4px 20px rgba(16, 185, 129, 0.35); transition: all 0.2s ease; margin-bottom: 12px;">
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
+          <span>📋 1-Tap Paste from Clipboard &amp; Verify</span>
+        </button>
+
+        <div style="position: relative; margin-bottom: 12px;">
+          <label style="display: block; font-size: 0.72rem; font-weight: 600; color: var(--color-muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;">
+            Or paste receipt text / HTML directly:
+          </label>
+          <textarea id="localCaptureText" rows="3" placeholder="Paste copied Telebirr slip text, SMS, or HTML here (not just the reference code)..." style="width: 100%; box-sizing: border-box; background: rgba(0, 0, 0, 0.5); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; color: #fff; padding: 10px; font-family: var(--font-mono); font-size: 0.76rem; resize: vertical;" oninput="onLocalCaptureTextInput(this.value)"></textarea>
+        </div>
+
+        <div style="display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap;">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="tool-btn" id="btnReopenReceipt" onclick="reopenReceiptTab()" style="background: rgba(255, 255, 255, 0.06); color: #90B0FF; border: 1px solid rgba(255, 255, 255, 0.1); padding: 7px 11px; font-size: 0.76rem;">
+              🔗 Open in New Tab
+            </button>
+            <button type="button" class="tool-btn" onclick="closeLocalCaptureModal(); openOcrModal(); document.getElementById('ocrFileInput').click();" style="background: rgba(255, 255, 255, 0.06); color: #FBBF24; border: 1px solid rgba(255, 255, 255, 0.1); padding: 7px 11px; font-size: 0.76rem;">
+              🖼️ OCR Screenshot
+            </button>
+          </div>
           <div style="display: flex; gap: 8px;">
-            <button type="button" class="tool-btn" onclick="closeLocalCaptureModal()" style="background: rgba(255, 255, 255, 0.08); color: #CBD5E1; padding: 8px 14px; font-size: 0.8rem;">Cancel</button>
-            <button type="button" class="btn-verify" onclick="submitLocalCaptureManual()" style="padding: 8px 18px; font-size: 0.82rem; min-height: unset;">Audit & Verify</button>
+            <button type="button" class="tool-btn" onclick="closeLocalCaptureModal()" style="background: rgba(255, 255, 255, 0.08); color: #CBD5E1; padding: 7px 12px; font-size: 0.78rem;">Cancel</button>
+            <button type="button" class="btn-verify" onclick="submitLocalCaptureManual()" style="padding: 7px 16px; font-size: 0.8rem; min-height: unset;">Audit &amp; Verify</button>
           </div>
         </div>
       </div>

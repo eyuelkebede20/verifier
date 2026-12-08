@@ -354,28 +354,95 @@ function extractPairsFromHtml(html: string): LabelValuePair[] {
   return pairs;
 }
 
+function extractPairsFromPlainText(text: string): LabelValuePair[] {
+  const pairs: LabelValuePair[] = [];
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const rows: string[][] = lines.map((line) =>
+    line
+      .split(/\t+|\s{2,}/)
+      .map((c) => c.trim())
+      .filter(Boolean)
+  );
+
+  const hasDigit = (texts: string[]) => texts.some((t) => /\d/.test(t));
+
+  for (let r = 0; r < rows.length; r++) {
+    const cells = rows[r];
+
+    if (cells.length === 2) {
+      pairs.push({ label: cells[0], value: cells[1] });
+      continue;
+    }
+
+    if (cells.length >= 3) {
+      const next = rows[r + 1] ?? [];
+      const headerLike = !hasDigit(cells);
+      const valueLike = next.length === cells.length && hasDigit(next);
+      if (headerLike && valueLike) {
+        for (let i = 0; i < cells.length; i++) {
+          pairs.push({ label: cells[i], value: next[i] });
+        }
+        r++;
+        continue;
+      }
+      for (let i = 0; i < cells.length - 1; i += 2) {
+        pairs.push({ label: cells[i], value: cells[i + 1] });
+      }
+      continue;
+    }
+
+    if (cells.length === 1) {
+      const colonIdx = cells[0].indexOf(':');
+      if (colonIdx > 1 && colonIdx < cells[0].length - 1) {
+        const lbl = cells[0].slice(0, colonIdx).trim();
+        const val = cells[0].slice(colonIdx + 1).trim();
+        if (lbl && val) {
+          pairs.push({ label: lbl, value: val });
+          continue;
+        }
+      }
+      if (r + 1 < rows.length && rows[r + 1].length === 1) {
+        pairs.push({ label: cells[0], value: rows[r + 1][0] });
+        r++;
+      }
+    }
+  }
+
+  return pairs;
+}
+
 /**
- * Parses raw official Telebirr receipt HTML with strict label-value association,
- * multi-column table handling, and fee-excluded priority amount resolution.
+ * Parses raw official Telebirr receipt HTML (or browser-copied plain text) with strict
+ * label-value association, multi-column table handling, and fee-excluded priority amount resolution.
  */
 export function parseOfficialTelebirrHtml(rawHtml: string): OfficialTelebirrReceipt {
+  const emptyReceipt: OfficialTelebirrReceipt = {
+    reference: null,
+    amount: null,
+    settledAmount: null,
+    totalPaidAmount: null,
+    serviceFee: null,
+    serviceFeeVat: null,
+    currency: 'UNKNOWN',
+    status: null,
+    paymentDate: null,
+    payerName: null,
+    payerPhone: null,
+    receiverName: null,
+    receiverAccount: null,
+    bankName: null,
+  };
+
   if (!rawHtml || typeof rawHtml !== 'string') {
-    return {
-      reference: null,
-      amount: null,
-      settledAmount: null,
-      totalPaidAmount: null,
-      serviceFee: null,
-      serviceFeeVat: null,
-      currency: 'UNKNOWN',
-      status: null,
-      paymentDate: null,
-      payerName: null,
-      payerPhone: null,
-      receiverName: null,
-      receiverAccount: null,
-      bankName: null,
-    };
+    return emptyReceipt;
+  }
+
+  if (/This request is not correct|Request Not Found/i.test(rawHtml)) {
+    return emptyReceipt;
   }
 
   const cleanHtml = rawHtml
@@ -383,7 +450,10 @@ export function parseOfficialTelebirrHtml(rawHtml: string): OfficialTelebirrRece
     .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
     .replace(/<noscript\b[^<]*(?:(?!<\/noscript>)<[^<]*)*<\/noscript>/gi, ' ');
 
-  const pairs = extractPairsFromHtml(rawHtml);
+  let pairs = extractPairsFromHtml(rawHtml);
+  if (pairs.length === 0) {
+    pairs = extractPairsFromPlainText(rawHtml);
+  }
 
   function findValue(labelPatterns: (string | RegExp)[]): string | null {
     for (const pattern of labelPatterns) {
