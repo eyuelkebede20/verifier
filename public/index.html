@@ -786,6 +786,7 @@
     .receipt-card.bank-telebirr::before { background: linear-gradient(90deg, #0284C7, #38BDF8); }
     .receipt-card.bank-dashen::before { background: linear-gradient(90deg, #2563EB, #60A5FA); }
     .receipt-card.bank-abyssinia::before { background: linear-gradient(90deg, #D97706, #FBBF24); }
+    .receipt-card.bank-awash::before { background: linear-gradient(90deg, #0D9488, #2DD4BF); }
     .receipt-card.bank-cbebirr::before { background: linear-gradient(90deg, #059669, #34D399); }
     .receipt-card.bank-mpesa::before { background: linear-gradient(90deg, #DC2626, #F87171); }
 
@@ -2179,6 +2180,9 @@
             <button type="button" class="bank-pill" data-bank="abyssinia">
               <span class="bank-dot"></span> Bank of Abyssinia
             </button>
+            <button type="button" class="bank-pill" data-bank="awash">
+              <span class="bank-dot"></span> Awash Bank
+            </button>
             <button type="button" class="bank-pill" data-bank="cbebirr">
               <span class="bank-dot"></span> CBE Birr
             </button>
@@ -2424,13 +2428,27 @@
           <div>
             <div class="provider-card-top">
               <span class="provider-title">Bank of Abyssinia</span>
-              <span class="provider-live-pill">Direct Portal</span>
+              <span class="provider-live-pill">Direct + QR Decrypt</span>
             </div>
             <p class="provider-desc">
-              Validates Apollo and BoA core banking transactions with exact 5-digit account suffix validation for zero fraud tolerance.
+              Validates Apollo and BoA core banking transactions with 5-digit suffix, slip URLs, or AES-256 encrypted QR codes.
             </p>
           </div>
           <button type="button" class="btn-card-test" onclick="loadSample('abyssinia', 'TESTBOA1234', '12345')">Test BoA Verification</button>
+        </div>
+
+        <!-- Awash Bank -->
+        <div class="provider-card">
+          <div>
+            <div class="provider-card-top">
+              <span class="provider-title">Awash Bank</span>
+              <span class="provider-live-pill">Direct Portal</span>
+            </div>
+            <p class="provider-desc">
+              Authenticates AwashPay digital receipts via awashpay.awashbank.com QR URLs and receipt token counters.
+            </p>
+          </div>
+          <button type="button" class="btn-card-test" onclick="loadSample('awash', 'TESTAWASH1234')">Test Awash Verification</button>
         </div>
 
         <!-- CBE Birr -->
@@ -2475,25 +2493,33 @@
         Integrate payment verification directly into your backend with a single <code>POST /verify</code> call. For production API keys and rate-limit provisioning, visit the <a href="/admin" style="color: #90B0FF; text-decoration: underline;">Admin Console</a>.
       </p>
 
-      <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #90B0FF; margin-bottom: 6px;">cURL Example</h4>
+      <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #90B0FF; margin-bottom: 6px;">cURL Example (with Fraud Assertion)</h4>
       <div class="code-pre-box" style="margin-bottom: 16px;">curl -X POST https://verifier.senaycreatives.com/verify \
   -H "Content-Type: application/json" \
   -H "x-api-key: your_api_key_here" \
   -d '{
     "reference": "96f8a3d1-...",
-    "suffix": "10001234"
+    "suffix": "10001234",
+    "expectedAmount": 1500.00
   }'</div>
 
       <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #90B0FF; margin-bottom: 6px;">Available Endpoints</h4>
-      <ul style="color: var(--color-ink-soft); font-size: 0.85rem; padding-left: 18px; line-height: 1.7;">
-        <li><code>POST /verify</code> — Universal smart detector</li>
-        <li><code>POST /verify-telebirr</code> — Telebirr direct inquiry</li>
-        <li><code>POST /verify-cbe</code> — CBE tokens & legacy FT-slips</li>
-        <li><code>POST /verify-dashen</code> — Dashen Bank / Amole</li>
-        <li><code>POST /verify-abyssinia</code> — Bank of Abyssinia</li>
+      <ul style="color: var(--color-ink-soft); font-size: 0.85rem; padding-left: 18px; line-height: 1.7; margin-bottom: 14px;">
+        <li><code>POST /verify</code> — Universal verifier (supports <code>reference</code>, <code>qrPayload</code>, <code>ocrText</code>, <code>html</code>, <code>expectedAmount</code>)</li>
+        <li><code>POST /identify</code> — On-device OCR/QR classifier &amp; BoA QR decryptor (zero image upload)</li>
+        <li><code>POST /verify-telebirr</code> — Telebirr direct inquiry or client-bounced <code>html</code></li>
+        <li><code>POST /verify-cbe</code> — CBE tokens &amp; legacy FT-slips</li>
+        <li><code>POST /verify-dashen</code> — Dashen Bank / Amole (PDF &amp; HTML portal)</li>
+        <li><code>POST /verify-abyssinia</code> — Bank of Abyssinia (suffix, slip URL, or encrypted QR)</li>
+        <li><code>POST /verify-awash</code> — Awash Bank (AwashPay URLs &amp; tokens)</li>
         <li><code>POST /verify-cbebirr</code> — CBE Birr mobile wallet</li>
         <li><code>POST /verify-mpesa</code> — Safaricom M-Pesa</li>
       </ul>
+
+      <h4 style="font-family: var(--font-display); font-size: 0.92rem; color: #34D399; margin-bottom: 6px;">AI Agent Skill &amp; Client-Bounce SDK</h4>
+      <p style="color: var(--color-ink-soft); font-size: 0.84rem; line-height: 1.5;">
+        Integrating with React Native ML Kit, Flutter, Web, or an AI coding agent? Read the <a href="/SKILL.md" target="_blank" style="color: #34D399; text-decoration: underline;">Senay Verifier Agent Skill (SKILL.md)</a> or discovery manifest at <a href="/.well-known/skills/index.json" target="_blank" style="color: #90B0FF; text-decoration: underline;">/.well-known/skills/index.json</a>.
+      </p>
     </div>
   </div>
 
@@ -2597,6 +2623,13 @@
         label: 'Dashen Bank Reference No.',
         placeholder: 'e.g. Dashen transaction reference...',
         helper: 'Queries Dashen Bank transaction verification portal.',
+        showSuffix: false,
+        showPhone: false,
+      },
+      awash: {
+        label: 'Awash Bank Token or Receipt URL',
+        placeholder: 'e.g. -2KDL95XE81-4U0000 or https://awashpay.awashbank.com:8225/...',
+        helper: 'Queries AwashPay official receipt portal using QR URL or token.',
         showSuffix: false,
         showPhone: false,
       },
@@ -2804,13 +2837,15 @@
       const upper = trimmed.toUpperCase();
       let detected = null;
 
-      if (upper.startsWith('FT') || upper.includes('COMMERCIAL BANK') || /^[0-9a-f]{8}-[0-9a-f]{4}/i.test(trimmed)) {
+      if (upper.startsWith('FT') || upper.includes('COMMERCIAL BANK') || /^[0-9a-f]{8}-[0-9a-f]{4}/i.test(trimmed) || /^(?:V\d{1,2}-|FHCX)/i.test(trimmed)) {
         detected = 'CBE';
-      } else if (upper.startsWith('TB') || upper.startsWith('R') || upper.includes('TELEBIRR') || /^\d{10,14}$/.test(trimmed)) {
+      } else if (upper.includes('AWASHPAY.AWASHBANK.COM') || /^-[A-Z0-9]{6,20}-[A-Z0-9]{2,12}$/i.test(trimmed)) {
+        detected = 'Awash';
+      } else if (upper.startsWith('TB') || /^D[A-Z0-9]{9}$/.test(upper) || upper.includes('TELEBIRR') || /^\d{10,14}$/.test(trimmed)) {
         detected = 'Telebirr';
-      } else if (upper.startsWith('DB') || upper.startsWith('DASHEN')) {
+      } else if (upper.startsWith('DB') || upper.startsWith('DASHEN') || upper.includes('DASHENBANKSC') || (/^[A-Z0-9]{16}$/.test(upper) && /\d/.test(upper))) {
         detected = 'Dashen';
-      } else if (upper.startsWith('BOA') || upper.startsWith('ABYSSINIA')) {
+      } else if (upper.startsWith('BOA') || upper.startsWith('ABYSSINIA') || upper.includes('BANKOFABYSSINIA')) {
         detected = 'BoA';
       } else if (upper.startsWith('CB') || upper.includes('CBE BIRR')) {
         detected = 'CBE Birr';
@@ -2856,20 +2891,67 @@
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Client-Side Telebirr Parser & Bounce Controller (Bypasses foreign hosting geo-blocks)
+    // Client-Side Telebirr Parser & Bounce Controller (Ported from SenayVerify)
     // ─────────────────────────────────────────────────────────────────────────
     function parseTelebirrClientSide(raw) {
       if (!raw || typeof raw !== 'string') return null;
 
+      // Reject Cloudflare challenge HTML
+      const lowerRaw = raw.toLowerCase();
+      if (!/telebirr|transaction\s*information|invoice\s*details|የቴሌብር|settled\s*amount/i.test(raw) &&
+          (lowerRaw.includes('cf-browser-verification') || lowerRaw.includes('cf_chl') || lowerRaw.includes('just a moment...'))) {
+        return null;
+      }
+
+      // Extract table label-value pairs (including multi-column header-above-value tables)
+      const stripHtml = (s) => s.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
+      const pairs = [];
+      const rowMatches = raw.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+      const rows = [];
+      for (const rHtml of rowMatches) {
+        if (/<table\b/i.test(rHtml)) continue;
+        const cells = (rHtml.match(/<(?:td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>/gi) || []).map(stripHtml).filter(Boolean);
+        if (cells.length) rows.push(cells);
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const c = rows[i];
+        if (c.length === 2) {
+          pairs.push({ label: c[0], value: c[1] });
+        } else if (c.length >= 3) {
+          const next = rows[i + 1] || [];
+          const headerLike = !c.some(t => /\d/.test(t));
+          const valueLike = next.length === c.length && next.some(t => /\d/.test(t));
+          if (headerLike && valueLike) {
+            for (let j = 0; j < c.length; j++) pairs.push({ label: c[j], value: next[j] });
+            i++;
+          } else {
+            for (let j = 0; j < c.length - 1; j += 2) pairs.push({ label: c[j], value: c[j + 1] });
+          }
+        }
+      }
+
+      const forbiddenFeeLabels = ['service fee', 'service charge', 'vat', 'tax', 'commission', 'የአገልግሎት ክፍያ', 'ተ.እ.ታ', 'ቫት'];
+      let pairAmountStr = '';
+      for (const p of pairs) {
+        const lbl = p.label.toLowerCase();
+        if (forbiddenFeeLabels.some(f => lbl.includes(f))) continue;
+        if (lbl.includes('settled amount') || lbl.includes('total paid') || lbl.includes('paid amount') || p.label.includes('የተከፈለው መጠን')) {
+          pairAmountStr = p.value;
+          if (lbl.includes('settled')) break;
+        }
+      }
+
       // Settled Amount extractor
-      const amountMatch = raw.match(/የተከፈለው\s+መጠን\/Settled\s+Amount.*?<\/td>\s*<td[^>]*>\s*([\d,]+(?:\.\d+)?\s+Birr)/is)
-        || raw.match(/Settled\s+Amount.*?([\d,]+(?:\.\d+)?\s+Birr)/is)
-        || raw.match(/(?:Settled\s*Amount|የተከፈለው\s*መጠን|Amount)[:\s]+([\d,]+(?:\.\d+)?\s*(?:Birr|ETB)?)/i);
+      const amountMatch = pairAmountStr ? [pairAmountStr, pairAmountStr] : (
+        raw.match(/የተከፈለው\s+መጠን\/Settled\s+Amount.*?<\/td>\s*<td[^>]*>\s*([\d,]+(?:\.\d+)?\s*Birr)/is)
+        || raw.match(/Settled\s+Amount.*?([\d,]+(?:\.\d+)?\s*Birr)/is)
+        || raw.match(/(?:Settled\s*Amount|የተከፈለው\s*መጠን)[:\s]+([\d,]+(?:\.\d+)?\s*(?:Birr|ETB)?)/i)
+      );
 
       // Receipt number extractor
       const receiptMatch = raw.match(/<td[^>]*class="[^"]*receipttableTd[^"]*receipttableTd2[^"]*"[^>]*>\s*([A-Z0-9]+)\s*<\/td>/i)
-        || raw.match(/(?:Receipt\s*No|ደረሰኝ\s*ቁጥር|Receipt\s*Number)[:\s]+([A-Z0-9]+)/i)
-        || raw.match(/\b(TB[A-Z0-9]+)\b/i);
+        || raw.match(/(?:Receipt\s*No|Invoice\s*No|Transaction\s*(?:No|Number)|ደረሰኝ\s*ቁጥር|የግብይት\s*ቁጥር)[:\s]+([A-Z0-9]{9,14})/i)
+        || raw.match(/\b((?:D|TB)[A-Z0-9]{8,12})\b/i);
 
       // Date extractor (DD-MM-YYYY HH:MM:SS)
       const dateMatch = raw.match(/(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})/);
@@ -2880,16 +2962,16 @@
 
       // Credited Party extractor
       const receiverMatch = raw.match(/የገንዘብ\s*ተቀባይ\s*ስም\/Credited\s*Party\s*name.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)
-        || raw.match(/(?:Credited\s*Party|የገንዘብ\s*ተቀባይ)[:\s]+([^\n\r<]+)/i);
+        || raw.match(/(?:Credited\s*Party|Receiver\s*Name|የገንዘብ\s*ተቀባይ)[:\s]+([^\n\r<]+)/i);
 
       const receiverAccMatch = raw.match(/የገንዘብ\s*ተቀባይ\s*ቴሌብር\s*ቁ\.\/Credited\s*party\s*account\s*no.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i);
 
       // Transaction Status extractor
       const statusMatch = raw.match(/የክፍያው\s*ሁኔታ\/transaction\s*status.*?<\/td>\s*<td[^>]*>\s*([^<]+)/i)
-        || (/(?:Completed|የተጠናቀቀ)/i.test(raw) ? ['Completed', 'Completed'] : null);
+        || (/(?:Completed|Successful|ተጠናቀቀ|ተጠናቋል)/i.test(raw) ? ['Completed', 'Completed'] : null);
 
       const amountStr = amountMatch ? amountMatch[1].replace(/<[^>]*>/g, '').trim() : '';
-      const receiptNo = receiptMatch ? receiptMatch[1].trim() : '';
+      const receiptNo = receiptMatch ? receiptMatch[1].trim().toUpperCase() : '';
 
       if (amountStr || receiptNo) {
         const numAmount = parseFloat(amountStr.replace(/[^0-9.]/g, '')) || 0;
@@ -3159,13 +3241,13 @@
       if (urlMatch) {
         cleanRef = urlMatch[1];
       } else {
-        const tbMatch = rawRef.match(/\b(TB[A-Za-z0-9]+|\d{10,18})\b/i);
+        const tbMatch = rawRef.match(/\b(D[A-Za-z0-9]{9}|TB[A-Za-z0-9]+|\d{10,18})\b/i);
         if (tbMatch && (currentBank === 'telebirr' || currentBank === 'universal')) {
           cleanRef = tbMatch[1];
         }
       }
 
-      const isTelebirr = currentBank === 'telebirr' || (currentBank === 'universal' && (/^TB/i.test(cleanRef) || /^\d{10,18}$/.test(cleanRef) || rawRef.toLowerCase().includes('telebirr')));
+      const isTelebirr = currentBank === 'telebirr' || (currentBank === 'universal' && (/^D[A-Z0-9]{9}$/i.test(cleanRef) || /^TB/i.test(cleanRef) || /^\d{10,18}$/.test(cleanRef) || rawRef.toLowerCase().includes('telebirr')));
 
       if (isTelebirr) {
         selectBank('telebirr');
@@ -4049,8 +4131,42 @@
       document.getElementById('refInput').focus();
     }
 
-    function processDetectedPayload(payload, source) {
-      const extracted = extractReceiptDetails(payload);
+    async function processDetectedPayload(payload, source) {
+      let extracted = extractReceiptDetails(payload);
+
+      // Server-side identification fallback (handles encrypted BoA AES-256-CBC QR codes & complex IPS formats)
+      if (!extracted.reference && payload && payload.trim().length >= 8) {
+        try {
+          const idRes = await fetch('/api/public-identify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ qrPayload: payload })
+          });
+          if (idRes.ok) {
+            const idData = await idRes.json();
+            if (idData.success && idData.reference) {
+              const bankMap = {
+                CBE: 'cbe',
+                TELEBIRR: 'telebirr',
+                DASHEN: 'dashen',
+                ABYSSINIA: 'abyssinia',
+                AWASH: 'awash',
+                CBE_BIRR: 'cbebirr',
+                MPESA: 'mpesa',
+              };
+              extracted = {
+                reference: idData.reference,
+                bankPill: bankMap[idData.detectedBank] || null,
+                bankTitle: idData.detectedBank || null,
+                suffix: idData.accountDigits || null,
+                phone: idData.phoneNumber || null,
+                amount: idData.amountHint || null,
+              };
+            }
+          }
+        } catch (_) {}
+      }
+
       currentExtractedData = extracted;
 
       if (extracted.bankPill) {
@@ -4087,7 +4203,7 @@
       'INVOICE', 'CONFIRMATION', 'REFERENCE', 'AUTHENTICATION'
     ]);
 
-    // Comprehensive Ethiopian Receipt & QR Data Extractor
+    // Comprehensive Ethiopian Receipt & QR Data Extractor (Ported & hardened with SenayVerify rules)
     function extractReceiptDetails(text) {
       const raw = text || '';
       let bankPill = null;
@@ -4097,28 +4213,62 @@
       let phone = null;
       let amount = null;
 
-      // 1. Check for URL patterns (common in CBE and Telebirr QR codes)
+      // 1. Check for URL patterns (CBE, Telebirr, Dashen, Awash, BoA)
       const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
       if (urlMatch) {
         const urlStr = urlMatch[0];
-        try {
-          const u = new URL(urlStr);
-          const qRef = u.searchParams.get('id') || u.searchParams.get('ref') || u.searchParams.get('token') || u.searchParams.get('txn') || u.searchParams.get('receiptNo');
-          if (qRef) reference = qRef;
-        } catch (_) {}
+        if (/awashpay\.awashbank\.com/i.test(urlStr)) {
+          const awashM = urlStr.match(/awashpay\.awashbank\.com(?::8225)?\/(-?[A-Za-z0-9]+-[A-Za-z0-9]+)/i);
+          if (awashM?.[1]) {
+            reference = awashM[1];
+            bankPill = 'awash';
+            bankTitle = 'Awash Bank';
+          }
+        } else if (/receipts?\.dashen(?:banksc|superapp)\.com\/receipt\//i.test(urlStr)) {
+          const dMatch = urlStr.match(/\/receipt\/([A-Za-z0-9]{10,24})/i);
+          if (dMatch?.[1]) {
+            reference = dMatch[1].toUpperCase();
+            bankPill = 'dashen';
+            bankTitle = 'Dashen Bank';
+          }
+        } else if (/cs\.bankofabyssinia\.com\/slip\//i.test(urlStr)) {
+          const trxMatch = urlStr.match(/[?&]trx=([A-Za-z0-9]+)/i);
+          if (trxMatch?.[1] && trxMatch[1].length > 5) {
+            reference = trxMatch[1].slice(0, -5).toUpperCase();
+            suffix = trxMatch[1].slice(-5);
+            bankPill = 'abyssinia';
+            bankTitle = 'Bank of Abyssinia';
+          }
+        } else if (/transactioninfo\.ethiotelecom\.et\/receipt\//i.test(urlStr)) {
+          const tbUrlM = urlStr.match(/\/receipt\/([A-Za-z0-9]+)/i);
+          if (tbUrlM?.[1]) {
+            reference = tbUrlM[1].toUpperCase();
+            bankPill = 'telebirr';
+            bankTitle = 'Telebirr';
+          }
+        } else {
+          try {
+            const u = new URL(urlStr);
+            const qRef = u.searchParams.get('id') || u.searchParams.get('ref') || u.searchParams.get('token') || u.searchParams.get('txn') || u.searchParams.get('receiptNo');
+            if (qRef) reference = qRef;
+          } catch (_) {}
+        }
 
         // CBE Mobile Banking Token in URL
-        const cbeUuid = urlStr.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-        if (cbeUuid) {
+        const cbeUuid = urlStr.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+          || urlStr.match(/mbreciept\.cbe\.com\.et\/([A-Za-z0-9_-]{8,64})/i);
+        if (!reference && cbeUuid) {
           reference = cbeUuid[1];
           bankPill = 'cbe';
           bankTitle = 'CBE Mobile Token';
         }
       }
 
-      // 2. Standalone CBE UUID token
+      // 2. Standalone CBE modern token (UUID, v2-..., fHCx...)
       if (!reference) {
-        const uuidMatch = raw.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        const uuidMatch = raw.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+          || raw.match(/\b(v\d{1,2}-[A-Za-z0-9_-]{6,64})\b/i)
+          || raw.match(/\b(fHCx[A-Za-z0-9]{6,64})\b/);
         if (uuidMatch) {
           reference = uuidMatch[1];
           bankPill = 'cbe';
@@ -4126,7 +4276,27 @@
         }
       }
 
-      // 3. Check for CBE FT Slip (with OCR character tolerance for F1/FI/F7 -> FT)
+      // 3. AwashPay token (-2KDL95XE81-4U0000)
+      if (!reference) {
+        const awashTok = raw.match(/(-[A-Za-z0-9]{6,16}-[A-Za-z0-9]{3,8})/);
+        if (awashTok) {
+          reference = awashTok[1];
+          bankPill = 'awash';
+          bankTitle = 'Awash Bank';
+        }
+      }
+
+      // 4. Dashen 16-char reference or IPS reference
+      if (!reference && (/dashen|receipts\.dashenbanksc\.com|ft\s*ref/i.test(raw) || /\b\d{3}IPSS[A-Z0-9]{9}\b/i.test(raw))) {
+        const d16 = raw.match(/\b([A-Z0-9]{16})\b/i);
+        if (d16 && /\d/.test(d16[1]) && !DICT_BLOCKLIST.has(d16[1].toUpperCase())) {
+          reference = d16[1].toUpperCase();
+          bankPill = 'dashen';
+          bankTitle = 'Dashen Bank';
+        }
+      }
+
+      // 5. Check for CBE FT Slip (with OCR character tolerance for F1/FI/F7 -> FT)
       const ftMatch = raw.match(/\b(F[T|I|1|7][0-9A-Z]{8,14})\b/i);
       if (ftMatch && !reference) {
         let code = ftMatch[1].toUpperCase();
@@ -4136,16 +4306,18 @@
         bankTitle = 'Commercial Bank of Ethiopia';
       }
 
-      // 4. Check for Telebirr
-      const tbMatch = raw.match(/\b(T[B|8|3][0-9A-Z]{8,14})\b/i) 
-        || raw.match(/\b(R[0-9A-Z]{9,15})\b/i)
-        || raw.match(/(?:trans\s*(?:no|id)|receipt\s*no|transaction\s*id|ደረሰኝ\s*ቁጥር)[:\s\.]+([A-Z0-9]{8,18})/i);
+      // 6. Check for Telebirr (D..., TB..., or labeled ref, excluding DICT_BLOCKLIST)
+      const tbMatch = raw.match(/\b(D[A-Z0-9]{9})\b/i)
+        || raw.match(/\b(T[B|8|3][0-9A-Z]{8,14})\b/i)
+        || raw.match(/(?:trans\s*(?:no|id)|receipt\s*no|transaction\s*(?:id|number)|ደረሰኝ\s*ቁጥር|የግብይት\s*ቁጥር)[:\s.]+([A-Z0-9]{9,14})/i);
       if (tbMatch && !reference) {
         let code = (tbMatch[1] || tbMatch[0]).toUpperCase();
         if (/^T[83]/.test(code)) code = 'TB' + code.slice(2);
-        reference = code;
-        bankPill = 'telebirr';
-        bankTitle = 'Telebirr';
+        if (!DICT_BLOCKLIST.has(code) && /\d/.test(code)) {
+          reference = code;
+          bankPill = 'telebirr';
+          bankTitle = 'Telebirr';
+        }
       }
 
       // 5. Standalone 10-14 numeric transaction ID (Telebirr/CBE)

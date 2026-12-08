@@ -90,9 +90,123 @@ export function extractPaymentDetails(data: unknown, provider: string): PaymentD
               : null,
         account: typeof d.creditAccount === 'string' ? d.creditAccount : null,
       };
+    case 'awash':
+      return {
+        amount: typeof d.amount === 'number' ? d.amount : d.amount != null ? parseFloat(String(d.amount)) : null,
+        account: typeof d.receiverAccount === 'string' ? d.receiverAccount : null,
+      };
+    case 'mpesa':
+      return {
+        amount: typeof d.amount === 'number' ? d.amount : null,
+        account: typeof d.receiverAccount === 'string' ? d.receiverAccount : null,
+      };
     default:
       return { amount: null, account: null };
   }
+}
+
+export interface ReceiptAssertionInput {
+  expectedAmount?: number;
+  amountTolerance?: number;
+  expectedReceiverAccount?: string;
+  expectedReceiverName?: string;
+}
+
+export interface ReceiptAssertionResult {
+  passed: boolean;
+  code?: 'ASSERTION_FAILED';
+  error?: string;
+}
+
+function extractReceiverName(data: unknown): string | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const cand =
+    d.receiverName ??
+    d.creditedPartyName ??
+    d.receiver ??
+    d.creditAccountHolder ??
+    null;
+  return typeof cand === 'string' && cand.trim() ? cand.trim() : null;
+}
+
+/**
+ * Validates verified receipt details against caller-supplied merchant expectations
+ * (`expectedAmount`, `expectedReceiverAccount`, `expectedReceiverName`).
+ */
+export function assertReceiptMatchesExpectations(
+  data: unknown,
+  provider: string,
+  assertions?: ReceiptAssertionInput
+): ReceiptAssertionResult {
+  if (!assertions) return { passed: true };
+
+  const hasAmountCheck =
+    assertions.expectedAmount !== undefined &&
+    assertions.expectedAmount !== null &&
+    Number.isFinite(Number(assertions.expectedAmount));
+  const hasReceiverAccountCheck = Boolean(assertions.expectedReceiverAccount?.trim());
+  const hasReceiverNameCheck = Boolean(assertions.expectedReceiverName?.trim());
+
+  if (!hasAmountCheck && !hasReceiverAccountCheck && !hasReceiverNameCheck) {
+    return { passed: true };
+  }
+
+  const details = extractPaymentDetails(data, provider);
+
+  if (hasAmountCheck) {
+    const expected = Number(assertions.expectedAmount);
+    const tolerance = Math.max(0, Number(assertions.amountTolerance ?? 0.01));
+    if (details.amount === null || !Number.isFinite(details.amount)) {
+      return {
+        passed: false,
+        code: 'ASSERTION_FAILED',
+        error: `Receipt amount missing; could not verify expected amount ${expected.toFixed(2)} ETB.`,
+      };
+    }
+    if (Math.abs(details.amount - expected) > tolerance) {
+      return {
+        passed: false,
+        code: 'ASSERTION_FAILED',
+        error: `Receipt amount mismatch. Expected ${expected.toFixed(2)} ETB, received ${details.amount.toFixed(2)} ETB.`,
+      };
+    }
+  }
+
+  if (hasReceiverAccountCheck) {
+    const expectedAcc = assertions.expectedReceiverAccount!.trim();
+    if (provider.toUpperCase() === 'CBE') {
+      if (!cbeAccountMatches(details.account, expectedAcc)) {
+        return {
+          passed: false,
+          code: 'ASSERTION_FAILED',
+          error: `Receiver CBE account mismatch.`,
+        };
+      }
+    } else if (details.account !== null && !accountMatches(details.account, expectedAcc)) {
+      return {
+        passed: false,
+        code: 'ASSERTION_FAILED',
+        error: `Receiver account mismatch.`,
+      };
+    }
+  }
+
+  if (hasReceiverNameCheck) {
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const expectedName = norm(assertions.expectedReceiverName!);
+    const actualRaw = extractReceiverName(data);
+    const actualName = actualRaw ? norm(actualRaw) : '';
+    if (!actualName || (!actualName.includes(expectedName) && !expectedName.includes(actualName))) {
+      return {
+        passed: false,
+        code: 'ASSERTION_FAILED',
+        error: `Receiver name mismatch. Expected "${assertions.expectedReceiverName}", received "${actualRaw || 'N/A'}".`,
+      };
+    }
+  }
+
+  return { passed: true };
 }
 
 /**

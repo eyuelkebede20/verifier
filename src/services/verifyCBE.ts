@@ -184,6 +184,54 @@ export async function verifyCBENew(token: string): Promise<VerifyResult> {
         }
     }
 
+    // Fallback: check modern public HTML receipt page (mbreciept.cbe.com.et/{token})
+    try {
+        const htmlUrl = `https://mbreciept.cbe.com.et/${encodeURIComponent(token)}`;
+        logger.info(`🔎 Attempting modern CBE HTML fallback: ${htmlUrl}`);
+        const htmlRes = await axios.get<string>(htmlUrl, {
+            httpsAgent: sharedHttpsAgent,
+            timeout: 10000,
+            headers: {
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            },
+        });
+        const body = String(htmlRes.data || '');
+        const isNotFound = /not\s*found|invalid\s*transaction|record\s*not\s*found|no transaction|unsuccessful/i.test(body);
+        if (!isNotFound && body.length > 100) {
+            const cleanHtml = body
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/&nbsp;|&#160;/gi, ' ')
+                .replace(/&amp;/gi, '&')
+                .replace(/\s+/g, ' ');
+
+            const amtMatch = cleanHtml.match(/(?:amount|transferred|credited|total)[^0-9]{0,20}([\d,]+(?:\.\d{1,2})?)/i)
+                || cleanHtml.match(/([\d,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i);
+            const statusMatch = cleanHtml.match(/\b(completed|successful|success|paid|settled)\b/i);
+            const senderMatch = cleanHtml.match(/(?:debited from|payer name)[:\s]+([A-Za-z][A-Za-z .'-]{1,80}?)(?:\s+for|\s+account|[,|])/i);
+            const receiverMatch = cleanHtml.match(/(?:credited party|receiver name|beneficiary name)[:\s]+([A-Za-z][A-Za-z .'-]{1,80}?)(?:\s+on|\s+account|[,|])/i);
+            const timeMatch = cleanHtml.match(/(\d{2}-[A-Za-z]{3}-\d{4}\s\d{1,2}:\d{2}\s?[AP]M|\d{2}-\d{2}-\d{4}\s\d{2}:\d{2}:\d{2})/i);
+
+            if (amtMatch?.[1] && statusMatch) {
+                const parsedAmt = Number.parseFloat(amtMatch[1].replace(/,/g, ''));
+                if (Number.isFinite(parsedAmt)) {
+                    return {
+                        success: true,
+                        payer: senderMatch?.[1]?.trim(),
+                        receiver: receiverMatch?.[1]?.trim(),
+                        amount: parsedAmt,
+                        date: timeMatch?.[1] ? new Date(timeMatch[1]) : undefined,
+                        reference: token,
+                    };
+                }
+            }
+        }
+    } catch (htmlErr: any) {
+        logger.debug(`mbreciept.cbe.com.et HTML fallback skipped: ${htmlErr?.message || htmlErr}`);
+    }
+
     return {
         success: false,
         error: 'CBE receipt service is temporarily unavailable. Please try again.',

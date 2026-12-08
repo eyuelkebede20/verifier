@@ -65,14 +65,17 @@ verifier/
 
 | Endpoint | Method | Input Body | Key Validation Rules |
 | :--- | :--- | :--- | :--- |
-| **`/verify`** | `POST` | `{ reference, suffix?, phoneNumber?, html? }` | Auto-detects provider based on reference pattern. Accepts `html` for client bounce. |
-| **`/verify-telebirr`** | `POST` | `{ reference?, html? }` | Scrapes Telebirr receipt portal or parses client-bounced raw HTML to bypass foreign geo-blocks. |
+| **`/verify`** | `POST` | `{ reference?, suffix?, phoneNumber?, html?, qrPayload?, ocrText?, expectedAmount? }` | Auto-detects provider from reference, QR, or OCR text. Accepts `html` for client bounce and fraud assertions. |
+| **`/identify`** | `POST` | `{ qrPayload?, ocrText?, text? }` | On-device OCR/QR classifier & BoA AES-256 QR decryptor (zero image upload). |
+| **`/verify-telebirr`** | `POST` | `{ reference?, html?, expectedAmount? }` | Scrapes Telebirr receipt portal or parses client-bounced raw HTML to bypass foreign geo-blocks. |
 | **`/verify-cbe`** | `POST` | `{ reference, accountSuffix? }` | Supports new token format or legacy `FT...` reference + 8-digit account suffix. |
-| **`/verify-dashen`** | `POST` | `{ reference }` | Queries Dashen portal. |
-| **`/verify-abyssinia`**| `POST` | `{ reference, suffix }` | `suffix` must be exactly 5 digits. |
+| **`/verify-dashen`** | `POST` | `{ reference, html? }` | Queries Dashen PDF/HTML portal. |
+| **`/verify-abyssinia`**| `POST` | `{ reference, suffix? }` | `suffix` is 5 digits (optional when BoA slip URL or encrypted QR payload is provided). |
+| **`/verify-awash`**    | `POST` | `{ reference, html? }` | Queries AwashPay receipt portal (`awashpay.awashbank.com:8225`) or parses client-bounced HTML. |
 | **`/verify-cbebirr`**  | `POST` | `{ receiptNumber, phoneNumber }` | `phoneNumber` must start with `251` (12 digits total). |
 | **`/verify-mpesa`**    | `POST` | `{ reference }` | Queries Safaricom M-Pesa receipt API. |
-| **`/api/public-verify`** | `POST` | `{ reference, bank?, suffix?, phoneNumber?, html? }` | Public receipt verification for the landing page tester UI with in-browser OCR, QR & Telebirr bounce. |
+| **`/api/public-verify`** | `POST` | `{ reference?, bank?, suffix?, phoneNumber?, html?, qrPayload?, ocrText? }` | Public receipt verification for the landing page tester UI with in-browser OCR, QR & Telebirr bounce. |
+| **`/SKILL.md`**        | `GET`  | *None* | Agent Skill markdown (`senay-verifier`) for AI coding agents & external app integration. |
 | **`/admin`**           | `GET`  | *None* | Developer & Admin Console UI for managing app keys & viewing live usage. |
 | **`/api/admin/login`** | `POST` | `{ key }` | Authenticates admin using `ADMIN_KEY`, `ADMIN_KEY_HASH`, or `UNKEY_ROOT_KEY`. |
 | **`/api/admin/keys`**  | `GET`, `POST` | `{ name, description?, rateLimit? }` | Lists or generates new app API keys. |

@@ -1,28 +1,41 @@
 /**
  * verifyUniversal.ts
  *
- * Shared smart-router logic. Called by both:
- *   - POST /verify        (verifyUniversalRoute.ts)
- *   - POST /verify-batch  (verifyBatch.ts)
+ * Shared smart-router logic. Called by:
+ *   - POST /verify
+ *   - POST /api/public-verify
  *
- * Returns a plain result object instead of writing to a response, so it can be
- * reused in any context (HTTP handler, batch loop, payment link confirm, etc.).
+ * Supports:
+ *   - Direct reference verification across CBE, Telebirr, Dashen, Abyssinia, Awash, CBE Birr, M-Pesa
+ *   - On-device OCR/QR payload auto-identification (`ocrText`, `qrPayload`)
+ *   - Client-bounce raw HTML parsing (`html` for Telebirr, Awash, Dashen)
+ *   - Anti-fraud merchant assertions (`expectedAmount`, `expectedReceiverAccount`, `expectedReceiverName`)
+ *   - Actionable `clientBounce` instructions when upstream Ethio Telecom geo-blocks foreign servers
  */
 
 import { verifyCBE } from './verifyCBE';
 import { verifyTelebirr, scrapeTelebirrReceipt, isValidReceipt } from './verifyTelebirr';
-import { verifyDashen } from './verifyDashen';
+import { verifyDashen, extractDashenReferenceFromUrl } from './verifyDashen';
 import { verifyAbyssinia } from './verifyAbyssinia';
 import { verifyCBEBirr } from './verifyCBEBirr';
+import { verifyAwash, extractAwashReferenceFromUrl, isValidAwashReference } from './verifyAwash';
+import { verifyMpesa } from './verifyMpesa';
+import { identifyReceiptInput } from './receiptIdentifier';
 import logger from '../utils/logger';
 import { extractLegacyCbeUrlData, isNewCbeReference } from '../utils/cbeReference';
+import { decryptBoaQr, extractBoaSlipData } from '../utils/boaQr';
+import { isValidTelebirrRef } from '../utils/telebirrUtils';
+import { assertReceiptMatchesExpectations, type ReceiptAssertionInput } from '../utils/paymentMatch';
 import receiptCache from '../utils/receiptCache';
 
-export interface SmartVerifyInput {
-  reference: string;
+export interface SmartVerifyInput extends ReceiptAssertionInput {
+  reference?: string;
   suffix?: string;
   phoneNumber?: string;
   html?: string;
+  qrPayload?: string;
+  ocrText?: string;
+  provider?: string;
   /** Retained for caller compatibility; provider services do not receive it. */
   apiKey?: string;
 }
@@ -33,8 +46,22 @@ export type SmartVerifyProvider =
   | 'TELEBIRR'
   | 'DASHEN'
   | 'ABYSSINIA'
+  | 'AWASH'
   | 'MPESA'
   | 'IMAGE';
+
+export interface ClientBounceInstructions {
+  required: boolean;
+  reason: 'GEO_BLOCKED' | 'UPSTREAM_UNREACHABLE';
+  provider: SmartVerifyProvider;
+  targetUrl: string;
+  method: 'GET';
+  bounceEndpoint: string;
+  payloadTemplate: {
+    reference: string;
+    html: string;
+  };
+}
 
 export interface SmartVerifyResult {
   success: boolean;
@@ -42,20 +69,33 @@ export interface SmartVerifyResult {
   data?: unknown;
   /** Present when success is false. */
   error?: string;
+  code?: string;
   details?: unknown;
-  /**
-   * Detected provider that handled (or attempted) this reference. Always set
-   * when a provider is identified — including the new CBE token/URL form.
-   * Undefined only for the very first "invalid reference length" rejection.
-   */
+  clientBounce?: ClientBounceInstructions;
   provider?: SmartVerifyProvider;
   /** Suggested HTTP status code for the caller to forward (default 200 on success). */
   httpStatus: number;
 }
 
+export function buildTelebirrBounceInstructions(reference: string): ClientBounceInstructions {
+  const cleanRef = reference.trim();
+  return {
+    required: true,
+    reason: 'GEO_BLOCKED',
+    provider: 'TELEBIRR',
+    targetUrl: `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`,
+    method: 'GET',
+    bounceEndpoint: '/verify-telebirr',
+    payloadTemplate: {
+      reference: cleanRef,
+      html: '<RAW_HTML_FROM_DEVICE_FETCH>',
+    },
+  };
+}
+
 function toFailedProviderResult(
   provider: SmartVerifyProvider,
-  result: unknown,
+  result: unknown
 ): SmartVerifyResult | null {
   if (!result || typeof result !== 'object') return null;
 
@@ -71,17 +111,96 @@ function toFailedProviderResult(
 }
 
 export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVerifyResult> {
-  const { suffix, phoneNumber } = input;
-  const trimmedRef = input.reference.trim();
+  let trimmedRef = (input.reference || '').trim();
+  let suffix = input.suffix?.trim();
+  let phoneNumber = input.phoneNumber?.trim();
+  let forcedProvider = input.provider?.trim().toUpperCase() as SmartVerifyProvider | undefined;
+
+  // ── 0. On-Device QR / OCR Payload Identification ───────────────────────────
+  if (input.qrPayload || input.ocrText) {
+    const idRes = identifyReceiptInput({
+      qrPayload: input.qrPayload,
+      ocrText: input.ocrText,
+      text: trimmedRef,
+    });
+    if (idRes.success && idRes.reference) {
+      if (!trimmedRef) trimmedRef = idRes.reference;
+      if (!forcedProvider && idRes.detectedBank) {
+        forcedProvider = idRes.detectedBank as SmartVerifyProvider;
+      }
+      if (!suffix && idRes.accountDigits) suffix = idRes.accountDigits;
+      if (!phoneNumber && idRes.phoneNumber) phoneNumber = idRes.phoneNumber;
+    }
+  }
+
+  // ── 0B. Client-bounced Telebirr HTML without explicit reference ────────────
+  if (!trimmedRef && input.html && typeof input.html === 'string' && input.html.trim().length > 0) {
+    const parsed = scrapeTelebirrReceipt(input.html);
+    if (parsed && isValidReceipt(parsed) && parsed.receiptNo) {
+      trimmedRef = parsed.receiptNo;
+      forcedProvider = 'TELEBIRR';
+    }
+  }
+
+  if (!trimmedRef) {
+    return {
+      success: false,
+      error: 'Missing reference, qrPayload, ocrText, or valid receipt html.',
+      httpStatus: 400,
+    };
+  }
+
   const len = trimmedRef.length;
   const isNewCBE = isNewCbeReference(trimmedRef);
   const legacyCbeLink = extractLegacyCbeUrlData(trimmedRef);
+  const boaSlip = extractBoaSlipData(trimmedRef);
+  const boaQr = !boaSlip.reference ? decryptBoaQr(trimmedRef) : null;
+  const awashUrlRef = extractAwashReferenceFromUrl(trimmedRef);
+  const isAwashToken = Boolean(awashUrlRef) || (isValidAwashReference(trimmedRef) && trimmedRef.includes('-'));
+  const dashenUrlRef = extractDashenReferenceFromUrl(trimmedRef);
 
-  // ── Basic length check ──────────────────────────────────────────────────────
-  if (!isNewCBE && !legacyCbeLink && len !== 10 && len !== 12 && len !== 16) {
+  const assertions: ReceiptAssertionInput = {
+    expectedAmount: input.expectedAmount,
+    amountTolerance: input.amountTolerance,
+    expectedReceiverAccount: input.expectedReceiverAccount,
+    expectedReceiverName: input.expectedReceiverName,
+  };
+
+  const finalizeSuccess = (res: SmartVerifyResult, cacheKeyRef: string, cacheKeySuffix?: string): SmartVerifyResult => {
+    if (res.success && res.data && res.provider) {
+      const check = assertReceiptMatchesExpectations(res.data, res.provider, assertions);
+      if (!check.passed) {
+        return {
+          success: false,
+          code: check.code || 'ASSERTION_FAILED',
+          error: check.error || 'Receipt assertion failed.',
+          provider: res.provider,
+          httpStatus: 422,
+          details: { verifiedData: res.data },
+        };
+      }
+      receiptCache.set('universal', cacheKeyRef, res, cacheKeySuffix);
+    }
+    return res;
+  };
+
+  // ── Basic shape check when not matched by structured URL/token/QR ──────────
+  const hasKnownStructuredFormat =
+    Boolean(forcedProvider) ||
+    isNewCBE ||
+    Boolean(legacyCbeLink) ||
+    Boolean(boaSlip.reference) ||
+    Boolean(boaQr) ||
+    isAwashToken ||
+    Boolean(dashenUrlRef) ||
+    len === 10 ||
+    len === 12 ||
+    len === 16;
+
+  if (!hasKnownStructuredFormat) {
     return {
       success: false,
-      error: 'Invalid reference length for automatic sorting.',
+      error: 'Invalid reference length or format for automatic sorting.',
       httpStatus: 400,
     };
   }
@@ -89,8 +208,24 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
   try {
     const cacheKeySuffix = suffix || phoneNumber;
     const cached = receiptCache.get<SmartVerifyResult>('universal', trimmedRef, cacheKeySuffix);
-    if (cached) {
+    if (cached && !input.html) {
       logger.info(`⚡ Cache HIT for reference: ${trimmedRef}`);
+      const assertionCheck =
+        cached.provider && cached.data
+          ? assertReceiptMatchesExpectations(cached.data, cached.provider, assertions)
+          : { passed: true };
+
+      if (!assertionCheck.passed) {
+        return {
+          success: false,
+          code: assertionCheck.code || 'ASSERTION_FAILED',
+          error: assertionCheck.error || 'Receipt assertion failed.',
+          provider: cached.provider,
+          httpStatus: 422,
+          details: { verifiedData: cached.data, cached: true },
+        };
+      }
+
       return {
         ...cached,
         details: {
@@ -100,14 +235,46 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
       };
     }
 
-    const returnSuccess = (res: SmartVerifyResult): SmartVerifyResult => {
-      if (res.success && res.data) {
-        receiptCache.set('universal', trimmedRef, res, cacheKeySuffix);
-      }
-      return res;
-    };
-    // ── Dashen Bank (16 chars, starts with 3 digits) ───────────────────────────
-    if (len === 16 && /^\d{3}/.test(trimmedRef)) {
+    // ── Awash Bank (URL, -token-counter, or explicit AWASH) ───────────────────
+    if (forcedProvider === 'AWASH' || isAwashToken) {
+      const result = await verifyAwash(trimmedRef, input.html);
+      const failure = toFailedProviderResult('AWASH', result);
+      if (failure) return failure;
+      return finalizeSuccess(
+        {
+          success: true,
+          data: result,
+          httpStatus: 200,
+          provider: 'AWASH',
+          details: input.html ? { source: 'client_bounce' } : undefined,
+        },
+        trimmedRef,
+        cacheKeySuffix
+      );
+    }
+
+    // ── Bank of Abyssinia Slip URL or Encrypted Native QR ─────────────────────
+    if (forcedProvider === 'ABYSSINIA' || boaSlip.reference || boaQr) {
+      const result = await verifyAbyssinia(trimmedRef, suffix);
+      const failure = toFailedProviderResult('ABYSSINIA', result);
+      if (failure) return failure;
+      return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'ABYSSINIA' }, trimmedRef, cacheKeySuffix);
+    }
+
+    // ── Safaricom M-Pesa (explicit provider) ──────────────────────────────────
+    if (forcedProvider === 'MPESA') {
+      const result = await verifyMpesa(trimmedRef);
+      const failure = toFailedProviderResult('MPESA', result);
+      if (failure) return failure;
+      return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'MPESA' }, trimmedRef, cacheKeySuffix);
+    }
+
+    // ── Dashen Bank (URL or 16-char alphanumeric reference with digits) ───────
+    if (
+      forcedProvider === 'DASHEN' ||
+      Boolean(dashenUrlRef) ||
+      (len === 16 && /^[A-Z0-9]{16}$/i.test(trimmedRef) && /\d/.test(trimmedRef) && !trimmedRef.toUpperCase().startsWith('FT'))
+    ) {
       if (suffix || phoneNumber) {
         return {
           success: false,
@@ -116,13 +283,23 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
           provider: 'DASHEN',
         };
       }
-      const result = await verifyDashen(trimmedRef);
+      const result = await verifyDashen(dashenUrlRef || trimmedRef, input.html);
       const failure = toFailedProviderResult('DASHEN', result);
       if (failure) return failure;
-      return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'DASHEN' });
+      return finalizeSuccess(
+        {
+          success: true,
+          data: result,
+          httpStatus: 200,
+          provider: 'DASHEN',
+          details: input.html ? { source: 'client_bounce' } : undefined,
+        },
+        trimmedRef,
+        cacheKeySuffix
+      );
     }
 
-    // ── Legacy CBE receipt URL (contains FT reference + embedded suffix) ─────
+    // ── Legacy CBE receipt URL / dashed / combined FT + 8-digit suffix ─────────
     if (legacyCbeLink) {
       if (phoneNumber) {
         return {
@@ -133,7 +310,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         };
       }
 
-      if (suffix && suffix.trim().length !== 8) {
+      if (suffix && suffix.length !== 8) {
         return {
           success: false,
           error: 'CBE suffix must be exactly 8 digits when provided.',
@@ -142,14 +319,14 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         };
       }
 
-      const result = await verifyCBE(trimmedRef, suffix?.trim());
+      const result = await verifyCBE(trimmedRef, suffix);
       const failure = toFailedProviderResult('CBE', result);
       if (failure) return failure;
-      return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' });
+      return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' }, trimmedRef, cacheKeySuffix);
     }
 
     // ── CBE & Abyssinia (12 chars, starts with "FT") ───────────────────────────
-    if (len === 12 && trimmedRef.toUpperCase().startsWith('FT')) {
+    if ((len === 12 && trimmedRef.toUpperCase().startsWith('FT')) || (forcedProvider === 'CBE' && /^FT/i.test(trimmedRef))) {
       if (!suffix) {
         return {
           success: false,
@@ -157,17 +334,16 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
           httpStatus: 400,
         };
       }
-      const trimmedSuffix = suffix.trim();
-      if (trimmedSuffix.length === 8) {
-        const result = await verifyCBE(trimmedRef, trimmedSuffix);
+      if (suffix.length === 8) {
+        const result = await verifyCBE(trimmedRef, suffix);
         const failure = toFailedProviderResult('CBE', result);
         if (failure) return failure;
-        return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' });
-      } else if (trimmedSuffix.length === 5) {
-        const result = await verifyAbyssinia(trimmedRef, trimmedSuffix);
+        return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' }, trimmedRef, cacheKeySuffix);
+      } else if (suffix.length === 5) {
+        const result = await verifyAbyssinia(trimmedRef, suffix);
         const failure = toFailedProviderResult('ABYSSINIA', result);
         if (failure) return failure;
-        return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'ABYSSINIA' });
+        return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'ABYSSINIA' }, trimmedRef, cacheKeySuffix);
       } else {
         return {
           success: false,
@@ -178,7 +354,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
     }
 
     // ── New CBE token / URL ───────────────────────────────────────────────────
-    if (isNewCBE) {
+    if (isNewCBE || forcedProvider === 'CBE') {
       if (suffix || phoneNumber) {
         return {
           success: false,
@@ -190,12 +366,12 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
       const result = await verifyCBE(trimmedRef);
       const failure = toFailedProviderResult('CBE', result);
       if (failure) return failure;
-      return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' });
+      return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE' }, trimmedRef, cacheKeySuffix);
     }
 
-    // ── CBE Birr & Telebirr (10 alphanumeric chars) ───────────────────────────
-    if (len === 10) {
-      if (!/^[A-Za-z0-9]{10}$/.test(trimmedRef)) {
+    // ── CBE Birr & Telebirr (10 alphanumeric chars, or forced TELEBIRR/CBE_BIRR) ─
+    if (len === 10 || forcedProvider === 'TELEBIRR' || forcedProvider === 'CBE_BIRR') {
+      if (len === 10 && !/^[A-Za-z0-9]{10}$/.test(trimmedRef) && forcedProvider !== 'TELEBIRR') {
         return {
           success: false,
           error: '10-character reference must be alphanumeric.',
@@ -210,9 +386,16 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         };
       }
 
-      if (phoneNumber) {
-        const trimmedPhone = phoneNumber.trim();
-        if (!trimmedPhone.startsWith('251') || trimmedPhone.length > 12 || trimmedPhone.length < 10) {
+      if (phoneNumber || forcedProvider === 'CBE_BIRR') {
+        if (!phoneNumber) {
+          return {
+            success: false,
+            error: 'CBE Birr verification requires phoneNumber starting with 251.',
+            httpStatus: 400,
+            provider: 'CBE_BIRR',
+          };
+        }
+        if (!phoneNumber.startsWith('251') || phoneNumber.length > 12 || phoneNumber.length < 10) {
           return {
             success: false,
             error: 'Invalid phone number format. Must start with 251 and be 12 digits long.',
@@ -220,35 +403,52 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
             provider: 'CBE_BIRR',
           };
         }
-        const result = await verifyCBEBirr(trimmedRef, trimmedPhone);
+        const result = await verifyCBEBirr(trimmedRef, phoneNumber);
         const failure = toFailedProviderResult('CBE_BIRR', result);
         if (failure) return failure;
-        return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE_BIRR' });
+        return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'CBE_BIRR' }, trimmedRef, cacheKeySuffix);
       } else {
-        // Telebirr
+        // Telebirr client bounce first
         if (input.html && typeof input.html === 'string' && input.html.trim().length > 0) {
           const parsed = scrapeTelebirrReceipt(input.html);
           if (parsed && isValidReceipt(parsed)) {
             logger.info('Successfully parsed Telebirr receipt from client bounce HTML.');
-            return returnSuccess({
-              success: true,
-              data: parsed,
-              httpStatus: 200,
-              provider: 'TELEBIRR',
-              details: { source: 'client_bounce' },
-            });
+            return finalizeSuccess(
+              {
+                success: true,
+                data: parsed,
+                httpStatus: 200,
+                provider: 'TELEBIRR',
+                details: { source: 'client_bounce' },
+              },
+              trimmedRef,
+              cacheKeySuffix
+            );
           }
         }
+
+        // Validate Telebirr reference before querying upstream (unless TEST/MOCK)
+        const isTestRef = /^(?:TEST|MOCK)/i.test(trimmedRef);
+        if (!isTestRef && forcedProvider === 'TELEBIRR' && !isValidTelebirrRef(trimmedRef)) {
+          return {
+            success: false,
+            error: 'Invalid Telebirr reference format.',
+            httpStatus: 400,
+            provider: 'TELEBIRR',
+          };
+        }
+
         const result = await verifyTelebirr(trimmedRef);
         if (!result) {
           return {
             success: false,
-            error: 'Receipt not found or could not be processed.',
+            error: 'Receipt not found or upstream Ethio Telecom receipt portal is geo-blocked from this server.',
             httpStatus: 404,
             provider: 'TELEBIRR',
+            clientBounce: buildTelebirrBounceInstructions(trimmedRef),
           };
         }
-        return returnSuccess({ success: true, data: result, httpStatus: 200, provider: 'TELEBIRR' });
+        return finalizeSuccess({ success: true, data: result, httpStatus: 200, provider: 'TELEBIRR' }, trimmedRef, cacheKeySuffix);
       }
     }
 
@@ -266,6 +466,7 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         details: err.details,
         httpStatus: 502,
         provider: 'TELEBIRR',
+        clientBounce: trimmedRef ? buildTelebirrBounceInstructions(trimmedRef) : undefined,
       };
     }
     return {

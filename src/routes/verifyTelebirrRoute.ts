@@ -1,41 +1,65 @@
 import { Router, Request, Response } from 'express';
 import { verifyTelebirr, scrapeTelebirrReceipt, isValidReceipt } from '../services/verifyTelebirr';
+import { buildTelebirrBounceInstructions } from '../services/verifyUniversal';
+import { isCloudflareChallenge } from '../utils/telebirrUtils';
+import { assertReceiptMatchesExpectations } from '../utils/paymentMatch';
 import receiptCache from '../utils/receiptCache';
 import logger from '../utils/logger';
 
 const router = Router();
 
 interface VerifyTelebirrRequestBody {
-    reference: string;
+    reference?: string;
     html?: string;
+    expectedAmount?: number;
+    amountTolerance?: number;
+    expectedReceiverAccount?: string;
+    expectedReceiverName?: string;
 }
 
 router.post<{}, {}, VerifyTelebirrRequestBody>(
     '/',
     async (req: Request<{}, {}, VerifyTelebirrRequestBody>, res: Response): Promise<void> => {
-        const { reference, html } = req.body;
+        const { reference, html, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body;
 
-        if (!reference || typeof reference !== 'string') {
-            res.status(400).json({ success: false, error: 'Missing reference.' });
+        if (!reference && !html) {
+            res.status(400).json({ success: false, error: 'Missing reference or html.' });
             return;
         }
 
-        const cleanRef = reference.trim();
-        if (cleanRef.length < 6 || !/^[A-Za-z0-9_-]{6,32}$/.test(cleanRef)) {
+        const cleanRef = typeof reference === 'string' ? reference.trim() : '';
+        if (cleanRef && (cleanRef.length < 6 || !/^[A-Za-z0-9_-]{6,32}$/.test(cleanRef))) {
             res.status(400).json({
                 success: false,
-                error: 'Invalid Telebirr reference format. Must be an alphanumeric code (e.g. CJT8R50V28 or TB...).'
+                error: 'Invalid Telebirr reference format. Must be an alphanumeric code (e.g. DJR1DSXKZH or TB...).'
             });
             return;
         }
 
+        const assertions = { expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName };
+
         // Fast path 1: Instant parse if client-provided HTML is present
         if (html && typeof html === 'string' && html.trim().length > 0) {
+            if (isCloudflareChallenge(html)) {
+                res.status(422).json({
+                    success: false,
+                    code: 'CLOUDFLARE_CHALLENGE',
+                    error: 'Provided HTML is a Cloudflare challenge page rather than a Telebirr receipt.',
+                    ...(cleanRef ? { clientBounce: buildTelebirrBounceInstructions(cleanRef) } : {}),
+                });
+                return;
+            }
             try {
                 const parsed = scrapeTelebirrReceipt(html);
                 if (parsed && isValidReceipt(parsed)) {
-                    logger.info(`⚡ Telebirr parsed instantly from provided HTML for: ${cleanRef}`);
-                    receiptCache.set('telebirr', cleanRef, parsed);
+                    const check = assertReceiptMatchesExpectations(parsed, 'telebirr', assertions);
+                    if (!check.passed) {
+                        res.status(422).json({ success: false, code: check.code, error: check.error, data: parsed });
+                        return;
+                    }
+                    const refKey = cleanRef || parsed.receiptNo;
+                    logger.info(`⚡ Telebirr parsed instantly from provided HTML for: ${refKey}`);
+                    if (refKey) receiptCache.set('telebirr', refKey, parsed);
                     res.json({
                         success: true,
                         data: parsed,
@@ -46,11 +70,20 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
             } catch (err: any) {
                 logger.warn('Failed parsing provided Telebirr HTML; falling back to upstream inquiry.', { error: err.message });
             }
+            if (!cleanRef) {
+                res.status(400).json({ success: false, error: 'Could not extract valid Telebirr receipt from provided HTML.' });
+                return;
+            }
         }
 
         // Fast path 2: High-speed in-memory cache hit (< 1ms)
         const cached = receiptCache.get<any>('telebirr', cleanRef);
         if (cached) {
+            const check = assertReceiptMatchesExpectations(cached, 'telebirr', assertions);
+            if (!check.passed) {
+                res.status(422).json({ success: false, code: check.code, error: check.error, data: cached });
+                return;
+            }
             logger.info(`⚡ Telebirr cache HIT for reference: ${cleanRef}`);
             res.json({
                 success: true,
@@ -63,13 +96,21 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
         try {
             const result = await verifyTelebirr(cleanRef);
             if (!result) {
-                res.status(404).json({ success: false, error: 'Receipt not found or could not be processed.' });
+                res.status(404).json({
+                    success: false,
+                    error: 'Receipt not found or upstream Telebirr portal is geo-blocked from this server.',
+                    clientBounce: buildTelebirrBounceInstructions(cleanRef),
+                });
                 return;
             }
 
-            // Cache immutable verified receipt
-            receiptCache.set('telebirr', cleanRef, result);
+            const check = assertReceiptMatchesExpectations(result, 'telebirr', assertions);
+            if (!check.passed) {
+                res.status(422).json({ success: false, code: check.code, error: check.error, data: result });
+                return;
+            }
 
+            receiptCache.set('telebirr', cleanRef, result);
             res.json({ success: true, data: result });
         } catch (err: any) {
             logger.error('Telebirr verification error:', err);
@@ -78,15 +119,17 @@ router.post<{}, {}, VerifyTelebirrRequestBody>(
                 res.status(502).json({
                     success: false,
                     error: err.message,
-                    details: err.details
+                    details: err.details,
+                    clientBounce: buildTelebirrBounceInstructions(cleanRef),
                 });
                 return;
             }
 
-            res.status(500).json({ 
-                success: false, 
+            res.status(500).json({
+                success: false,
                 error: 'Server error verifying Telebirr receipt.',
-                message: err instanceof Error ? err.message : 'Unknown error'
+                message: err instanceof Error ? err.message : 'Unknown error',
+                clientBounce: buildTelebirrBounceInstructions(cleanRef),
             });
         }
     }

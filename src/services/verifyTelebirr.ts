@@ -2,6 +2,11 @@ import axios, { AxiosError } from "axios";
 import { sharedHttpsAgent } from '../utils/httpClient';
 import * as cheerio from "cheerio";
 import logger from '../utils/logger';
+import {
+    isCloudflareChallenge,
+    parseOfficialTelebirrHtml,
+    getOcrReferenceVariants,
+} from '../utils/telebirrUtils';
 import type {
     TelebirrProbeDetails,
     TelebirrRouteStatus
@@ -268,19 +273,38 @@ export function scrapeTelebirrReceipt(html: string): TelebirrReceipt {
     }
 
 
+    const official = parseOfficialTelebirrHtml(html);
+
+    const resolvedCreditedName = creditedPartyName || official.receiverName || "";
+    const resolvedCreditedAcc = creditedPartyAccountNo || official.receiverAccount || "";
+    const resolvedBankName = bankName || official.bankName || "";
+    const resolvedSettled =
+        getSettledAmount() ||
+        (official.settledAmount !== null ? `${official.settledAmount} Birr` :
+         official.amount !== null ? `${official.amount} Birr` : "");
+    const resolvedTotal =
+        getTextWithFallback("ጠቅላላ የተከፈለ/Total Paid Amount") ||
+        (official.totalPaidAmount !== null ? `${official.totalPaidAmount} Birr` : "");
+    const resolvedServiceFee =
+        getServiceFee() ||
+        (official.serviceFee !== null ? `${official.serviceFee} Birr` : "");
+    const resolvedServiceFeeVat =
+        getTextWithFallback("የአገልግሎት ክፍያ ተ.እ.ታ/Service fee VAT") ||
+        (official.serviceFeeVat !== null ? `${official.serviceFeeVat} Birr` : "");
+
     return {
-        payerName: getTextWithFallback("የከፋይ ስም/Payer Name"),
-        payerTelebirrNo: getTextWithFallback("የከፋይ ቴሌብር ቁ./Payer telebirr no."),
-        creditedPartyName,
-        creditedPartyAccountNo,
-        transactionStatus: getTextWithFallback("የክፍያው ሁኔታ/transaction status"),
-        receiptNo: getReceiptNo(),
-        paymentDate: getPaymentDate(),
-        settledAmount: getSettledAmount(),
-        serviceFee: getServiceFee(),
-        serviceFeeVAT: getTextWithFallback("የአገልግሎት ክፍያ ተ.እ.ታ/Service fee VAT"),
-        totalPaidAmount: getTextWithFallback("ጠቅላላ የተከፈለ/Total Paid Amount"),
-        bankName,
+        payerName: getTextWithFallback("የከፋይ ስም/Payer Name") || official.payerName || "",
+        payerTelebirrNo: getTextWithFallback("የከፋይ ቴሌብር ቁ./Payer telebirr no.") || official.payerPhone || "",
+        creditedPartyName: resolvedCreditedName,
+        creditedPartyAccountNo: resolvedCreditedAcc,
+        transactionStatus: getTextWithFallback("የክፍያው ሁኔታ/transaction status") || official.status || "",
+        receiptNo: getReceiptNo() || official.reference || "",
+        paymentDate: getPaymentDate() || official.paymentDate || "",
+        settledAmount: resolvedSettled,
+        serviceFee: resolvedServiceFee,
+        serviceFeeVAT: resolvedServiceFeeVat,
+        totalPaidAmount: resolvedTotal,
+        bankName: resolvedBankName,
         customerNote: getTextWithFallback("የደንበኛ መልዕክት/Customer Note")
     };
 }
@@ -362,9 +386,15 @@ async function fetchFromPrimarySource(
         logger.debug(`Received response with status: ${response.status}`);
 
         const rawHtml = response.data;
-        if (typeof rawHtml === 'string' && (rawHtml.includes('This request is not correct') || rawHtml.includes('Request Not Found'))) {
-            logger.info(`Telebirr receipt not found ('This request is not correct') for: ${reference}`);
-            return null;
+        if (typeof rawHtml === 'string') {
+            if (isCloudflareChallenge(rawHtml)) {
+                logger.warn(`Telebirr primary source returned Cloudflare challenge for: ${reference}`);
+                return null;
+            }
+            if (rawHtml.includes('This request is not correct') || rawHtml.includes('Request Not Found')) {
+                logger.info(`Telebirr receipt not found ('This request is not correct') for: ${reference}`);
+                return null;
+            }
         }
 
         const extractedData = scrapeTelebirrReceipt(rawHtml);
@@ -1076,10 +1106,12 @@ export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt
 
 // Add this helper function to validate receipt data
 export function isValidReceipt(receipt: TelebirrReceipt): boolean {
-    // Check if essential fields have values
+    // Check if essential fields have values (supports both P2P and multi-column invoice layouts)
     return Boolean(
         receipt.receiptNo &&
-        receipt.payerName &&
-        receipt.transactionStatus
+        receipt.transactionStatus &&
+        (receipt.payerName || receipt.settledAmount || receipt.totalPaidAmount)
     );
 }
+
+export { isCloudflareChallenge, parseOfficialTelebirrHtml, getOcrReferenceVariants };

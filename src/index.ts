@@ -5,13 +5,18 @@ import fs from 'node:fs';
 import dotenv from 'dotenv';
 dotenv.config();
 
-import { runSmartVerify } from './services/verifyUniversal';
+import { runSmartVerify, buildTelebirrBounceInstructions } from './services/verifyUniversal';
 import { verifyTelebirr, scrapeTelebirrReceipt, isValidReceipt } from './services/verifyTelebirr';
 import { verifyCBE } from './services/verifyCBE';
 import { verifyDashen } from './services/verifyDashen';
 import { verifyAbyssinia } from './services/verifyAbyssinia';
 import { verifyCBEBirr } from './services/verifyCBEBirr';
+import { verifyAwash } from './services/verifyAwash';
 import { verifyMpesa } from './services/verifyMpesa';
+import { identifyReceiptInput } from './services/receiptIdentifier';
+import { isCloudflareChallenge } from './utils/telebirrUtils';
+import { assertReceiptMatchesExpectations } from './utils/paymentMatch';
+import { SENAY_VERIFIER_SKILL_MD, getSkillIndexManifest } from './utils/agentSkill';
 import { apiKeyAuth } from './middleware/apiKeyAuth';
 import { rateLimiter } from './middleware/rateLimiter';
 import adminRoutes from './routes/adminRoutes';
@@ -56,17 +61,23 @@ app.get('/health', (_req: Request, res: Response) => {
 
 const getApiSpec = () => ({
   name: 'Senay Payment Verification API',
-  version: '3.1.0-standalone',
-  description: 'Central Ethiopian bank & mobile money receipt verification microservice',
+  version: '3.2.0-standalone',
+  description: 'Central Ethiopian bank & mobile money receipt verification microservice with on-device OCR/QR identification, client-bounce geo-block bypass, and Agent Skill support',
+  skillUrl: '/SKILL.md',
   endpoints: [
-    { method: 'POST', path: '/verify', description: 'Smart universal verifier (auto-detects provider). Accepts { reference, suffix?, phoneNumber?, html? }' },
-    { method: 'POST', path: '/verify-telebirr', description: 'Ethio Telecom Telebirr receipt verification. Accepts { reference } or client-bounced { reference?, html } to bypass foreign IP geo-restrictions' },
+    { method: 'POST', path: '/verify', description: 'Smart universal verifier (auto-detects provider from reference, qrPayload, ocrText, or html). Supports expectedAmount / expectedReceiverAccount assertions.' },
+    { method: 'POST', path: '/identify', description: 'On-device OCR/QR payload classifier (zero image upload). Identifies bank, reference, account suffix, and decrypts BoA AES-256-CBC QR codes.' },
+    { method: 'POST', path: '/verify-telebirr', description: 'Ethio Telecom Telebirr receipt verification. Accepts { reference?, html?, expectedAmount? } with automatic client-bounce guidance.' },
     { method: 'POST', path: '/verify-cbe', description: 'Commercial Bank of Ethiopia (CBE) verification. Accepts { reference, accountSuffix? }' },
-    { method: 'POST', path: '/verify-dashen', description: 'Dashen Bank transaction verification. Accepts { reference }' },
-    { method: 'POST', path: '/verify-abyssinia', description: 'Bank of Abyssinia transaction verification. Accepts { reference, suffix } (5-digit account suffix)' },
+    { method: 'POST', path: '/verify-dashen', description: 'Dashen Bank transaction verification. Accepts { reference, html? }' },
+    { method: 'POST', path: '/verify-abyssinia', description: 'Bank of Abyssinia verification. Accepts { reference, suffix? } (also supports BoA slip URLs and encrypted QR payloads)' },
+    { method: 'POST', path: '/verify-awash', description: 'Awash Bank verification. Accepts { reference, html? } (AwashPay URLs or -TX-COUNTER tokens)' },
     { method: 'POST', path: '/verify-cbebirr', description: 'CBE Birr mobile wallet verification. Accepts { receiptNumber, phoneNumber }' },
     { method: 'POST', path: '/verify-mpesa', description: 'Safaricom M-Pesa receipt verification. Accepts { reference }' },
     { method: 'POST', path: '/api/public-verify', description: 'Web receipt verification for landing page UI' },
+    { method: 'POST', path: '/api/public-identify', description: 'Public OCR/QR payload identification for landing page UI' },
+    { method: 'GET', path: '/SKILL.md', description: 'Agent Skill markdown instructions for integrating Senay Verifier' },
+    { method: 'GET', path: '/.well-known/skills/index.json', description: 'Well-known Agent Skills discovery index' },
     { method: 'GET', path: '/admin', description: 'Admin console & API usage monitor' },
     { method: 'GET', path: '/health', description: 'Health check' },
     { method: 'GET', path: '/api', description: 'API specification & endpoints' },
@@ -75,6 +86,26 @@ const getApiSpec = () => ({
 
 app.get('/api', (_req: Request, res: Response) => {
   res.json(getApiSpec());
+});
+
+// Agent Skill Discovery & Markdown Endpoints (Public)
+app.get(['/SKILL.md', '/.well-known/skills/senay-verifier/SKILL.md'], (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.send(SENAY_VERIFIER_SKILL_MD);
+});
+
+app.get('/api/skill', (_req: Request, res: Response) => {
+  res.json({
+    name: 'senay-verifier',
+    format: 'agent-skill-md',
+    markdown: SENAY_VERIFIER_SKILL_MD,
+  });
+});
+
+app.get('/.well-known/skills/index.json', (req: Request, res: Response) => {
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host'] || req.get('host') || 'verifier.senaycreatives.com';
+  res.json(getSkillIndexManifest(`${protocol}://${host}`));
 });
 
 // 2. Root / Landing Page (HTML for browsers, JSON for API clients)
@@ -160,17 +191,38 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// 4. Public Web Verification (for Landing Page checker UI)
+// 4. Public Web Identification & Verification (for Landing Page checker UI)
+app.post('/api/public-identify', (req: Request, res: Response): void => {
+  const { qrPayload, ocrText, text } = req.body || {};
+  if (!qrPayload && !ocrText && !text) {
+    res.status(400).json({ success: false, error: 'Provide qrPayload, ocrText, or text to identify.' });
+    return;
+  }
+  const result = identifyReceiptInput({ qrPayload, ocrText, text });
+  res.json(result);
+});
+
 app.post('/api/public-verify', async (req: Request, res: Response): Promise<void> => {
-  const { reference, bank, suffix, phoneNumber, accountSuffix, html } = req.body;
-  if (!reference || typeof reference !== 'string') {
+  const { reference, bank, suffix, phoneNumber, accountSuffix, html, qrPayload, ocrText } = req.body;
+  let resolvedInputRef = typeof reference === 'string' ? reference.trim() : '';
+  let resolvedSuffix = (suffix || accountSuffix || '').trim();
+  let resolvedPhone = (phoneNumber || '').trim();
+
+  if (!resolvedInputRef && (qrPayload || ocrText)) {
+    const identified = identifyReceiptInput({ qrPayload, ocrText });
+    if (identified.success && identified.reference) {
+      resolvedInputRef = identified.reference;
+      if (!resolvedSuffix && identified.accountDigits) resolvedSuffix = identified.accountDigits;
+      if (!resolvedPhone && identified.phoneNumber) resolvedPhone = identified.phoneNumber;
+    }
+  }
+
+  if (!resolvedInputRef && !(typeof html === 'string' && html.trim().length > 0)) {
     res.status(400).json({ success: false, error: 'Please enter a transaction reference or receipt ID.' });
     return;
   }
 
-  const trimmedRef = reference.trim();
-  const resolvedSuffix = (suffix || accountSuffix || '').trim();
-  const resolvedPhone = (phoneNumber || '').trim();
+  const trimmedRef = resolvedInputRef;
 
   // Instant response for sample / mock references
   if (trimmedRef.toUpperCase().startsWith('TEST') || trimmedRef.toUpperCase().startsWith('MOCK')) {
@@ -235,13 +287,16 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
       if (!result.success) throw new Error(result.error || 'CBE verification failed.');
       resultData = result;
     } else if (selectedBank === 'dashen') {
-      const result = await verifyDashen(trimmedRef);
+      const result = await verifyDashen(trimmedRef, typeof html === 'string' ? html : undefined);
       if (!result.success) throw new Error(result.error || 'Dashen verification failed.');
       resultData = result;
     } else if (selectedBank === 'abyssinia') {
-      if (!resolvedSuffix) throw new Error('Bank of Abyssinia requires a 5-digit account suffix.');
-      const result = await verifyAbyssinia(trimmedRef, resolvedSuffix);
+      const result = await verifyAbyssinia(trimmedRef, resolvedSuffix || undefined);
       if (!result.success) throw new Error(result.error || 'Bank of Abyssinia verification failed.');
+      resultData = result;
+    } else if (selectedBank === 'awash') {
+      const result = await verifyAwash(trimmedRef, typeof html === 'string' ? html : undefined);
+      if (!result.success) throw new Error(result.error || 'Awash Bank verification failed.');
       resultData = result;
     } else if (selectedBank === 'cbebirr') {
       if (!resolvedPhone) throw new Error('CBE Birr requires the customer phone number.');
@@ -254,16 +309,21 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     } else {
       // Smart universal verify
       const result = await runSmartVerify({
-        reference: trimmedRef,
+        reference: trimmedRef || undefined,
         suffix: resolvedSuffix || undefined,
         phoneNumber: resolvedPhone || undefined,
         html: typeof html === 'string' ? html : undefined,
+        qrPayload: typeof qrPayload === 'string' ? qrPayload : undefined,
+        ocrText: typeof ocrText === 'string' ? ocrText : undefined,
       });
       if (!result.success) {
-        throw new Error(result.error || 'Could not verify transaction with detected bank.');
+        const err: any = new Error(result.error || 'Could not verify transaction with detected bank.');
+        err.clientBounce = result.clientBounce;
+        throw err;
       }
       resultData = (result.data as any)?.data || result.data;
-      if ((result.details as any)?.provider) detectedProvider = (result.details as any).provider;
+      if (result.provider) detectedProvider = result.provider.toLowerCase();
+      else if ((result.details as any)?.provider) detectedProvider = (result.details as any).provider;
     }
 
     // Standardize fields for receipt card
@@ -330,50 +390,102 @@ app.post('/api/public-verify', async (req: Request, res: Response): Promise<void
     res.status(422).json({
       success: false,
       error: err.message || 'Verification could not be completed.',
+      ...(err.clientBounce ? { clientBounce: err.clientBounce } : {}),
     });
   }
 });
 
+// 4B. On-Device OCR / QR Payload Identification (Authenticated API)
+app.post('/identify', (req: Request, res: Response): void => {
+  const { qrPayload, ocrText, text } = req.body || {};
+  if (!qrPayload && !ocrText && !text) {
+    res.status(400).json({ success: false, error: 'Provide qrPayload, ocrText, or text.' });
+    return;
+  }
+  const result = identifyReceiptInput({ qrPayload, ocrText, text });
+  res.json(result);
+});
+
 // 5. Smart Universal Verification (Authenticated API)
 app.post('/verify', async (req: Request, res: Response): Promise<void> => {
-  const { reference, suffix, phoneNumber, html } = req.body;
-  if (!reference || typeof reference !== 'string') {
-    res.status(400).json({ success: false, error: 'Missing or invalid transaction reference.' });
+  const {
+    reference,
+    suffix,
+    phoneNumber,
+    html,
+    qrPayload,
+    ocrText,
+    provider,
+    expectedAmount,
+    amountTolerance,
+    expectedReceiverAccount,
+    expectedReceiverName,
+  } = req.body || {};
+
+  if (!reference && !qrPayload && !ocrText && !html) {
+    res.status(400).json({ success: false, error: 'Missing reference, qrPayload, ocrText, or receipt html.' });
     return;
   }
 
+  const refStr = typeof reference === 'string' ? reference.trim() : '';
+
   // Handle mock/test references immediately for testing
-  if (reference.toUpperCase().startsWith('TEST') || reference.toUpperCase().startsWith('MOCK')) {
-    res.json({
-      success: true,
-      data: {
-        payerName: 'Test Client',
-        receiverName: 'Test Receiver',
-        receiverAccount: '1000234567891',
-        amount: 500,
-        settledAmount: '500.00 Birr',
-        totalPaidAmount: '500.00 Birr',
-        transactionStatus: 'COMPLETED',
-        receiptNo: reference,
-        paymentDate: new Date().toISOString(),
-      },
+  if (refStr && (refStr.toUpperCase().startsWith('TEST') || refStr.toUpperCase().startsWith('MOCK'))) {
+    const mockData = {
+      payerName: 'Test Client',
+      receiverName: 'Test Receiver',
+      receiverAccount: '1000234567891',
+      amount: 500,
+      settledAmount: '500.00 Birr',
+      totalPaidAmount: '500.00 Birr',
+      transactionStatus: 'COMPLETED',
+      receiptNo: refStr,
+      paymentDate: new Date().toISOString(),
+    };
+    const check = assertReceiptMatchesExpectations(mockData, provider || 'cbe', {
+      expectedAmount,
+      amountTolerance,
+      expectedReceiverAccount,
+      expectedReceiverName,
     });
+    if (!check.passed) {
+      res.status(422).json({ success: false, code: check.code, error: check.error, data: mockData });
+      return;
+    }
+    res.json({ success: true, data: mockData });
     return;
   }
 
   try {
-    const result = await runSmartVerify({ reference, suffix, phoneNumber, html });
+    const result = await runSmartVerify({
+      reference: refStr || undefined,
+      suffix,
+      phoneNumber,
+      html,
+      qrPayload,
+      ocrText,
+      provider,
+      expectedAmount,
+      amountTolerance,
+      expectedReceiverAccount,
+      expectedReceiverName,
+    });
     if (!result.success) {
       res.status(result.httpStatus).json({
         success: false,
+        ...(result.code ? { code: result.code } : {}),
         error: result.error,
+        ...(result.provider ? { provider: result.provider } : {}),
+        ...(result.clientBounce ? { clientBounce: result.clientBounce } : {}),
         ...(result.details ? { details: result.details } : {}),
       });
       return;
     }
 
     const responseBody =
-      (result.data as any)?.success !== undefined ? result.data : { success: true, data: result.data };
+      (result.data as any)?.success !== undefined
+        ? { ...(result.data as object), ...(result.provider ? { provider: result.provider } : {}) }
+        : { success: true, provider: result.provider, data: result.data, ...(result.details ? { details: result.details } : {}) };
     res.json(responseBody);
   } catch (err: any) {
     logger.error('Universal verification error:', err);
@@ -383,18 +495,34 @@ app.post('/verify', async (req: Request, res: Response): Promise<void> => {
 
 // 6. Provider-specific Endpoints (Authenticated APIs)
 app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> => {
-  const { reference, html } = req.body;
+  const { reference, html, expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName } = req.body || {};
   if (!reference && !html) {
     res.status(400).json({ success: false, error: 'Missing reference or html.' });
     return;
   }
 
   const cleanRef = typeof reference === 'string' ? reference.trim() : '';
+  const assertions = { expectedAmount, amountTolerance, expectedReceiverAccount, expectedReceiverName };
 
   // Client bounce: parse client-fetched raw HTML
   if (html && typeof html === 'string' && html.trim().length > 0) {
+    if (isCloudflareChallenge(html)) {
+      res.status(422).json({
+        success: false,
+        code: 'CLOUDFLARE_CHALLENGE',
+        error: 'Provided HTML is a Cloudflare challenge page rather than a Telebirr receipt.',
+        ...(cleanRef ? { clientBounce: buildTelebirrBounceInstructions(cleanRef) } : {}),
+      });
+      return;
+    }
+
     const parsed = scrapeTelebirrReceipt(html);
     if (parsed && isValidReceipt(parsed)) {
+      const check = assertReceiptMatchesExpectations(parsed, 'telebirr', assertions);
+      if (!check.passed) {
+        res.status(422).json({ success: false, code: check.code, error: check.error, data: parsed });
+        return;
+      }
       const refKey = cleanRef || parsed.receiptNo;
       if (refKey) {
         receiptCache.set('telebirr', refKey, parsed);
@@ -426,6 +554,11 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
   // Fast path: In-memory cache hit (< 1ms)
   const cached = receiptCache.get<any>('telebirr', cleanRef);
   if (cached) {
+    const check = assertReceiptMatchesExpectations(cached, 'telebirr', assertions);
+    if (!check.passed) {
+      res.status(422).json({ success: false, code: check.code, error: check.error, data: cached });
+      return;
+    }
     logger.info(`⚡ Telebirr cache HIT for: ${cleanRef}`);
     res.json({ success: true, data: cached, details: { cached: true } });
     return;
@@ -434,13 +567,26 @@ app.post('/verify-telebirr', async (req: Request, res: Response): Promise<void> 
   try {
     const result = await verifyTelebirr(cleanRef);
     if (!result) {
-      res.status(404).json({ success: false, error: 'Receipt not found or could not be processed.' });
+      res.status(404).json({
+        success: false,
+        error: 'Receipt not found or upstream Telebirr portal is geo-blocked from this server.',
+        clientBounce: buildTelebirrBounceInstructions(cleanRef),
+      });
+      return;
+    }
+    const check = assertReceiptMatchesExpectations(result, 'telebirr', assertions);
+    if (!check.passed) {
+      res.status(422).json({ success: false, code: check.code, error: check.error, data: result });
       return;
     }
     receiptCache.set('telebirr', cleanRef, result);
     res.json({ success: true, data: result });
   } catch (err: any) {
-    res.status(502).json({ success: false, error: err?.message || 'Telebirr verification failed.' });
+    res.status(502).json({
+      success: false,
+      error: err?.message || 'Telebirr verification failed.',
+      clientBounce: buildTelebirrBounceInstructions(cleanRef),
+    });
   }
 });
 
@@ -473,14 +619,14 @@ app.post('/verify-cbe', async (req: Request, res: Response): Promise<void> => {
 });
 
 app.post('/verify-dashen', async (req: Request, res: Response): Promise<void> => {
-  const { reference } = req.body;
-  if (!reference) {
-    res.status(400).json({ success: false, error: 'Missing reference.' });
+  const { reference, html } = req.body || {};
+  if (!reference && !html) {
+    res.status(400).json({ success: false, error: 'Missing reference or html.' });
     return;
   }
 
   try {
-    const result = await verifyDashen(reference);
+    const result = await verifyDashen(reference || '', html);
     res.json(result);
   } catch (err: any) {
     res.status(502).json({ success: false, error: err?.message || 'Dashen verification failed.' });
@@ -488,17 +634,76 @@ app.post('/verify-dashen', async (req: Request, res: Response): Promise<void> =>
 });
 
 app.post('/verify-abyssinia', async (req: Request, res: Response): Promise<void> => {
-  const { reference, suffix } = req.body;
-  if (!reference || !suffix) {
-    res.status(400).json({ success: false, error: 'Missing reference or suffix (5 digits).' });
+  const { reference, suffix } = req.body || {};
+  if (!reference) {
+    res.status(400).json({ success: false, error: 'Missing reference, slip URL, or encrypted BoA QR payload.' });
     return;
   }
 
   try {
     const result = await verifyAbyssinia(reference, suffix);
+    if (!result.success && result.statusCode === 400) {
+      res.status(400).json(result);
+      return;
+    }
     res.json(result);
   } catch (err: any) {
     res.status(502).json({ success: false, error: err?.message || 'Abyssinia verification failed.' });
+  }
+});
+
+app.post('/verify-awash', async (req: Request, res: Response): Promise<void> => {
+  const { reference, html } = req.body || {};
+  if (!reference && !html) {
+    res.status(400).json({ success: false, error: 'Missing reference (AwashPay URL or -TX-COUNTER token) or html.' });
+    return;
+  }
+
+  const refStr = typeof reference === 'string' ? reference.trim() : '';
+  if (refStr && (refStr.toUpperCase().startsWith('TEST') || refStr.toUpperCase().startsWith('MOCK'))) {
+    res.json({
+      success: true,
+      transactionNumber: refStr,
+      reference: refStr,
+      senderName: 'Test Client',
+      receiverName: 'Test Receiver',
+      amount: 500,
+      amountFormatted: '500.00 ETB',
+      currency: 'ETB',
+      status: 'COMPLETED',
+      date: new Date(),
+    });
+    return;
+  }
+
+  try {
+    const result = await verifyAwash(refStr, html);
+    if (!result.success) {
+      res.status(result.errorKind === 'invalid_input' ? 400 : 422).json(result);
+      return;
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(502).json({ success: false, error: err?.message || 'Awash verification failed.' });
+  }
+});
+
+app.get('/verify-awash', async (req: Request, res: Response): Promise<void> => {
+  const reference = typeof req.query.reference === 'string' ? req.query.reference.trim() : '';
+  if (!reference) {
+    res.status(400).json({ success: false, error: 'Missing reference query parameter.' });
+    return;
+  }
+
+  try {
+    const result = await verifyAwash(reference);
+    if (!result.success) {
+      res.status(result.errorKind === 'invalid_input' ? 400 : 422).json(result);
+      return;
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(502).json({ success: false, error: err?.message || 'Awash verification failed.' });
   }
 });
 

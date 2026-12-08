@@ -3,6 +3,9 @@ import pdf from 'pdf-parse';
 import { sharedHttpsAgent } from '../utils/httpClient';
 import logger from '../utils/logger';
 
+export const DASHEN_HTML_RECEIPT_BASE_URL = 'https://receipts.dashenbanksc.com/receipt';
+export const DASHEN_REFERENCE_REGEX = /^[A-Z0-9]{16}$/;
+
 export interface DashenVerifyResult {
     success: boolean;
     senderName?: string;
@@ -33,13 +36,98 @@ function titleCase(str: string): string {
     return str.toLowerCase().replace(/\b\w/g, char => char.toUpperCase());
 }
 
+export function extractDashenReferenceFromUrl(urlStr: string): string | null {
+    if (!urlStr) return null;
+    const trimmed = urlStr.trim();
+    const match = trimmed.match(
+        /^https?:\/\/receipts?\.dashen(?:banksc|superapp)\.com\/receipt\/([A-Za-z0-9]{10,24})(?:[/?#]|$)/i
+    );
+    if (match?.[1]) {
+        return match[1].toUpperCase();
+    }
+    return null;
+}
+
+export function parseDashenHtml(html: string, fallbackRef?: string): DashenVerifyResult {
+    if (
+        !html ||
+        (!html.includes('Dashen Bank') &&
+            !html.includes('Electronic Receipt') &&
+            !html.includes('Transaction Reference'))
+    ) {
+        return {
+            success: false,
+            error: 'Dashen receipt not found or invalid HTML format.',
+        };
+    }
+
+    const getTagValue = (labelRegex: RegExp): string | undefined => {
+        const match = html.match(labelRegex);
+        return match?.[1] ? match[1].trim() : undefined;
+    };
+
+    const senderName = getTagValue(/Sender\s*Name:\s*<\/strong>\s*([^<]+)/i);
+    const senderAccountNumber = getTagValue(/Sender\s*Account\s*Number:\s*<\/strong>\s*([^<]+)/i);
+    const serviceType = getTagValue(/Service\s*Type:\s*<\/strong>\s*([^<]+)/i);
+    const receiverName = getTagValue(/Receiver\s*Name:\s*<\/strong>\s*([^<]+)/i);
+    const institutionName = getTagValue(/Beneficiary\s*Bank\s*Name:\s*<\/strong>\s*([^<]+)/i);
+    const phoneNo = getTagValue(/Receiver\s*Account\s*Number:\s*<\/strong>\s*([^<]+)/i);
+    const txRef = getTagValue(/Transaction\s*Reference:\s*<\/strong>\s*([^<]+)/i);
+    const txDateRaw = getTagValue(/Transaction\s*Date:\s*<\/strong>\s*([^<]+)/i);
+
+    const txAmountMatch = html.match(/Transaction\s*Amount\s*<\/td>\s*<td[^>]*>([^<]+)<\/td>/i);
+    const totalMatch = html.match(/Total\s*<\/td>\s*<td[^>]*>([^<]+)<\/td>/i);
+
+    const parseAmt = (raw?: string): number | undefined => {
+        if (!raw) return undefined;
+        const m = raw.trim().match(/([\d,]+(?:\.\d{1,2})?)/);
+        if (!m?.[1]) return undefined;
+        const n = Number(m[1].replace(/,/g, ''));
+        return Number.isFinite(n) ? n : undefined;
+    };
+
+    const transactionAmount = parseAmt(txAmountMatch?.[1]) ?? parseAmt(totalMatch?.[1]);
+    const total = parseAmt(totalMatch?.[1]);
+    const transactionReference = (txRef || fallbackRef || '').trim().toUpperCase();
+    const transactionDate = txDateRaw ? new Date(txDateRaw) : undefined;
+
+    if (!transactionReference || transactionAmount === undefined) {
+        return {
+            success: false,
+            error: 'Could not extract reference or amount from Dashen HTML receipt.',
+        };
+    }
+
+    return {
+        success: true,
+        senderName: senderName ? titleCase(senderName) : undefined,
+        senderAccountNumber,
+        serviceType,
+        receiverName: receiverName ? titleCase(receiverName) : undefined,
+        phoneNo,
+        institutionName: institutionName ? titleCase(institutionName) : undefined,
+        transactionReference,
+        transactionDate: transactionDate && !Number.isNaN(transactionDate.getTime()) ? transactionDate : undefined,
+        transactionAmount,
+        total,
+    };
+}
+
 export async function verifyDashen(
-    transactionReference: string
+    transactionReference: string,
+    htmlBounce?: string
 ): Promise<DashenVerifyResult> {
-    const url = `https://receipt.dashensuperapp.com/receipt/${transactionReference}`;
+    const cleanRef = (extractDashenReferenceFromUrl(transactionReference) || transactionReference || '')
+        .trim()
+        .toUpperCase();
+
+    if (htmlBounce && typeof htmlBounce === 'string' && htmlBounce.trim().length > 0) {
+        const parsedHtml = parseDashenHtml(htmlBounce, cleanRef);
+        if (parsedHtml.success) return parsedHtml;
+    }
+
+    const url = `https://receipt.dashensuperapp.com/receipt/${cleanRef}`;
     const maxRetries = 3;
-
-
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
@@ -60,115 +148,94 @@ export async function verifyDashen(
             const isLastAttempt = attempt === maxRetries;
             const status = error.response?.status;
             if (status === 404 || status === 400 || status === 401 || status === 403) {
-                logger.warn(`⚠️ Dashen receipt not found or invalid (HTTP ${status}): ${transactionReference}`);
-                return {
-                    success: false,
-                    error: `Dashen receipt not found or invalid transaction reference.`
-                };
+                logger.warn(`⚠️ Dashen PDF portal returned HTTP ${status}, trying receipts.dashenbanksc.com HTML portal...`);
+                break;
             }
-            
+
             logger.warn(`⚠️ Dashen receipt fetch failed (Attempt ${attempt}/${maxRetries}): ${error.message}`);
 
-            // If it's the last attempt, return failure
             if (isLastAttempt) {
-                logger.error('❌ All retry attempts failed for Dashen receipt.');
-                return {
-                    success: false,
-                    error: `Failed to fetch receipt after ${maxRetries} attempts: ${error.message}`
-                };
+                logger.warn('⚠️ Dashen PDF portal exhausted retries, trying receipts.dashenbanksc.com HTML portal...');
+                break;
             }
 
-            // Wait before retrying
             const backoffMs = Math.min(600, 250 * Math.pow(2, attempt - 1));
             await new Promise(resolve => setTimeout(resolve, backoffMs));
         }
     }
 
-    // Should theoretically not reach here due to the return in loop
-    return {
-        success: false,
-        error: 'Unknown error in retry loop'
-    };
+    // Fallback: official Dashen HTML portal (ported from SenayVerify)
+    try {
+        const htmlUrl = `${DASHEN_HTML_RECEIPT_BASE_URL}/${cleanRef}`;
+        logger.info(`🔎 Fetching Dashen HTML fallback: ${htmlUrl}`);
+        const htmlRes = await axios.get<string>(htmlUrl, {
+            httpsAgent: sharedHttpsAgent,
+            timeout: 15000,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            },
+        });
+        const parsed = parseDashenHtml(String(htmlRes.data || ''), cleanRef);
+        if (parsed.success) {
+            return parsed;
+        }
+        return {
+            success: false,
+            error: parsed.error || 'Dashen receipt not found or invalid transaction reference.',
+        };
+    } catch (htmlErr: any) {
+        logger.warn(`⚠️ Dashen HTML fallback failed: ${htmlErr?.message || htmlErr}`);
+        return {
+            success: false,
+            error: 'Dashen receipt not found or invalid transaction reference.',
+        };
+    }
 }
 
 async function parseDashenReceipt(buffer: ArrayBuffer): Promise<DashenVerifyResult> {
     try {
         logger.info(`📊 PDF buffer size: ${buffer.byteLength} bytes`);
-        
+
         const parsed = await pdf(Buffer.from(buffer));
         const rawText = parsed.text.replace(/\s+/g, ' ').trim();
-        
-        logger.info('📄 Parsing Dashen receipt text');
-        logger.debug(`📝 Raw PDF text length: ${rawText.length} characters`);
-        
-        // Log first and last 500 characters of PDF text for debugging
-        const textPreview = rawText.length > 1000 
-            ? `${rawText.substring(0, 500)}...${rawText.substring(rawText.length - 500)}`
-            : rawText;
-        logger.debug(`🔍 PDF text preview: ${textPreview}`);
-        
-        logger.info('🔎 Starting field extraction with regex patterns...');
 
-        // Extract sender information
-        logger.debug('👤 Extracting sender information...');
+        logger.info('📄 Parsing Dashen receipt text');
+
         const senderNameMatch = rawText.match(/Sender\s*Name\s*:?\s*(.*?)\s+(?:Sender\s*Account|Account)/i);
         const senderName = senderNameMatch?.[1]?.trim();
-        logger.debug(`👤 Sender name regex result: ${senderNameMatch ? `Found: "${senderName}"` : 'No match'}`);
-        
+
         const senderAccountMatch = rawText.match(/Sender\s*Account\s*(?:Number)?\s*:?\s*([A-Z0-9\*\-]+)/i);
         const senderAccountNumber = senderAccountMatch?.[1]?.trim();
-        logger.debug(`🏦 Sender account regex result: ${senderAccountMatch ? `Found: "${senderAccountNumber}"` : 'No match'}`);
-        
-        // Extract transaction details
-        logger.debug('💳 Extracting transaction details...');
+
         const transactionChannelMatch = rawText.match(/Transaction\s*Channel\s*:?\s*(.*?)\s+(?:Service|Type)/i);
         const transactionChannel = transactionChannelMatch?.[1]?.trim();
-        logger.debug(`💳 Transaction channel regex result: ${transactionChannelMatch ? `Found: "${transactionChannel}"` : 'No match'}`);
-        
+
         const serviceTypeMatch = rawText.match(/Service\s*Type\s*:?\s*(.*?)\s+(?:Narrative|Description)/i);
         const serviceType = serviceTypeMatch?.[1]?.trim();
-        logger.debug(`🔧 Service type regex result: ${serviceTypeMatch ? `Found: "${serviceType}"` : 'No match'}`);
-        
+
         const narrativeMatch = rawText.match(/Narrative\s*:?\s*(.*?)\s+(?:Receiver|Phone)/i);
         const narrative = narrativeMatch?.[1]?.trim();
-        logger.debug(`📝 Narrative regex result: ${narrativeMatch ? `Found: "${narrative}"` : 'No match'}`);
-        
-        // Extract receiver information
-        logger.debug('📞 Extracting receiver information...');
+
         const receiverNameMatch = rawText.match(/Receiver\s*Name\s*:?\s*(.*?)\s+(?:Phone|Institution)/i);
         const receiverName = receiverNameMatch?.[1]?.trim();
-        logger.debug(`📞 Receiver name regex result: ${receiverNameMatch ? `Found: "${receiverName}"` : 'No match'}`);
-        
+
         const phoneNoMatch = rawText.match(/Phone\s*(?:No\.?|Number)?\s*:?\s*([\+\d\-\s]+)/i);
         const phoneNo = phoneNoMatch?.[1]?.trim();
-        logger.debug(`📱 Phone number regex result: ${phoneNoMatch ? `Found: "${phoneNo}"` : 'No match'}`);
-        
+
         const institutionNameMatch = rawText.match(/Institution\s*Name\s*:?\s*(.*?)\s+(?:Transaction|Reference)/i);
         const institutionName = institutionNameMatch?.[1]?.trim();
-        logger.debug(`🏢 Institution name regex result: ${institutionNameMatch ? `Found: "${institutionName}"` : 'No match'}`);
-        
-        // Extract reference numbers
-        logger.debug('🔢 Extracting reference numbers...');
+
         const transactionReferenceMatch = rawText.match(/Transaction\s*Reference\s*:?\s*([A-Z0-9\-]+)/i);
         const transactionReference = transactionReferenceMatch?.[1]?.trim();
-        logger.debug(`🔢 Transaction reference regex result: ${transactionReferenceMatch ? `Found: "${transactionReference}"` : 'No match'}`);
-        
+
         const transferReferenceMatch = rawText.match(/Transfer\s*Reference\s*:?\s*([A-Z0-9\-]+)/i);
         const transferReference = transferReferenceMatch?.[1]?.trim();
-        logger.debug(`🔄 Transfer reference regex result: ${transferReferenceMatch ? `Found: "${transferReference}"` : 'No match'}`);
-        
-        // Extract date
-        logger.debug('📅 Extracting transaction date...');
+
         const dateMatch = rawText.match(/Transaction\s*Date\s*(?:&\s*Time)?\s*:?\s*([\d\/\-,: ]+(?:[APM]{2})?)/i);
         const dateRaw = dateMatch?.[1]?.trim();
-        logger.debug(`📅 Date regex result: ${dateMatch ? `Found: "${dateRaw}"` : 'No match'}`);
         const transactionDate = dateRaw ? new Date(dateRaw) : undefined;
-        if (dateRaw && transactionDate) {
-            logger.debug(`📅 Parsed date: ${transactionDate.toISOString()}`);
-        }
-        
-        // Extract amounts and fees
-        logger.debug('💰 Extracting amounts and fees...');
+
         const transactionAmount = extractAmountWithLogging(rawText, /Transaction\s*Amount\s*(?:ETB|Birr)?\s*([\d,]+\.?\d*)/i, 'Transaction Amount');
         const serviceCharge = extractAmountWithLogging(rawText, /Service\s*Charge\s*(?:ETB|Birr)?\s*([\d,]+\.?\d*)/i, 'Service Charge');
         const exciseTax = extractAmountWithLogging(rawText, /Excise\s*Tax\s*(?:\(15%\))?\s*(?:ETB|Birr)?\s*([\d,]+\.?\d*)/i, 'Excise Tax');
@@ -180,15 +247,10 @@ async function parseDashenReceipt(buffer: ArrayBuffer): Promise<DashenVerifyResu
         const discountAmount = extractAmountWithLogging(rawText, /Discount\s*Amount\s*(?:ETB|Birr)?\s*([\d,]+\.?\d*)/i, 'Discount Amount');
         const total = extractAmountWithLogging(rawText, /Total\s*(?:ETB|Birr)?\s*([\d,]+\.?\d*)/i, 'Total');
 
-        // Apply title case to names
-        logger.debug('✨ Applying title case formatting...');
         const formattedSenderName = senderName ? titleCase(senderName) : undefined;
         const formattedReceiverName = receiverName ? titleCase(receiverName) : undefined;
         const formattedInstitutionName = institutionName ? titleCase(institutionName) : undefined;
-        
-        logger.debug(`✨ Formatted names - Sender: "${formattedSenderName}", Receiver: "${formattedReceiverName}", Institution: "${formattedInstitutionName}"`);
 
-        // Log final extracted data structure
         const extractedData = {
             senderName: formattedSenderName,
             senderAccountNumber,
@@ -212,11 +274,7 @@ async function parseDashenReceipt(buffer: ArrayBuffer): Promise<DashenVerifyResu
             discountAmount,
             total
         };
-        
-        logger.info('📋 Final extracted data structure:', extractedData);
 
-        // Check if we have minimum required fields
-        logger.debug(`🔍 Validation check - Transaction Reference: ${transactionReference ? '✅' : '❌'}, Transaction Amount: ${transactionAmount ? '✅' : '❌'}`);
         if (transactionReference && transactionAmount) {
             logger.info('✅ PDF parsing successful - all required fields extracted');
             return {
@@ -224,8 +282,6 @@ async function parseDashenReceipt(buffer: ArrayBuffer): Promise<DashenVerifyResu
                 ...extractedData
             };
         } else {
-            logger.warn('⚠️ PDF parsing failed - missing required fields');
-            logger.warn(`❌ Missing fields: ${!transactionReference ? 'Transaction Reference ' : ''}${!transactionAmount ? 'Transaction Amount' : ''}`);
             return {
                 success: false,
                 error: 'Could not extract required fields (Transaction Reference and Amount) from PDF.'
@@ -233,21 +289,11 @@ async function parseDashenReceipt(buffer: ArrayBuffer): Promise<DashenVerifyResu
         }
     } catch (parseErr: any) {
         logger.error('❌ Dashen PDF parsing failed:', parseErr.message);
-        return { 
-            success: false, 
-            error: 'Error parsing PDF data' 
+        return {
+            success: false,
+            error: 'Error parsing PDF data'
         };
     }
-}
-
-function extractAmount(text: string, regex: RegExp): number | undefined {
-    const match = text.match(regex);
-    if (match && match[1]) {
-        const cleanAmount = match[1].replace(/,/g, '');
-        const amount = parseFloat(cleanAmount);
-        return isNaN(amount) ? undefined : amount;
-    }
-    return undefined;
 }
 
 function extractAmountWithLogging(text: string, regex: RegExp, fieldName: string): number | undefined {
@@ -259,8 +305,6 @@ function extractAmountWithLogging(text: string, regex: RegExp, fieldName: string
         const result = isNaN(amount) ? undefined : amount;
         logger.debug(`💰 ${fieldName} regex result: Found: "${rawValue}" → Parsed: ${result}`);
         return result;
-    } else {
-        logger.debug(`💰 ${fieldName} regex result: No match`);
-        return undefined;
     }
+    return undefined;
 }
