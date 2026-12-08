@@ -3146,13 +3146,13 @@
       } else {
         localStorage.setItem('verifier_route_mode', 'local');
         if (badge) badge.className = 'routing-mode-pill mode-local';
-        if (badgeText) badgeText.textContent = '🇪🇹 Local Phone / Ethiopia Direct';
-        if (desc) desc.textContent = 'Bypasses UK server geofence! Opens official receipt directly on your phone/browser, captures slip locally, and populates the verified card.';
-        if (stateText) stateText.textContent = 'Local Direct';
+        if (badgeText) badgeText.textContent = '🇪🇹 Local Phone / App Direct';
+        if (desc) desc.textContent = 'For native mobile apps & Capacitor PWAs: fetches official receipts directly on your Ethiopian device IP. (Standard web browsers cannot verify Telebirr without the app.)';
+        if (stateText) stateText.textContent = 'App Direct';
         if (btnText && !btnText.textContent.includes('Verifying')) {
-          btnText.textContent = 'Verify Settlement (Local Direct)';
+          btnText.textContent = 'Verify Settlement (App Direct)';
         }
-        showToast('🇪🇹 Local Device Mode Active (Ethiopia Direct)');
+        showToast('🇪🇹 App Direct Mode Active');
       }
     }
 
@@ -3517,7 +3517,13 @@
           } catch (_) {}
         }
 
-        openLocalCaptureModal(cleanRef, receiptUrl);
+        const resultContainer = document.getElementById('resultContainer');
+        if (resultContainer) resultContainer.style.display = 'block';
+        showError(
+          'Telebirr verification cannot be done on a browser and requires the mobile app instead.',
+          cleanRef,
+          { code: 'BROWSER_UNSUPPORTED_TELEBIRR', provider: 'telebirr' }
+        );
         return;
       }
 
@@ -3725,43 +3731,23 @@
       const safeMsg = escapeHtml(msg || 'Verification failed.');
       const safeRefUrl = encodeURIComponent(cleanRef);
 
-      // 1. Geo-block / Ethio Telecom unreachable -> Offer Ethiopian Client Bounce
-      if (hasBounce && cleanRef) {
+      // 1. Telebirr unavailable in browser (geo-blocked / CORS restricted) -> Requires mobile app
+      if ((hasBounce || code === 'BROWSER_UNSUPPORTED_TELEBIRR') && (provider === 'TELEBIRR' || !provider || hasBounce)) {
+        container.style.display = 'block';
         container.innerHTML = `
           <div class="alert-error" style="align-items: flex-start; text-align: left;">
             <svg width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink: 0; margin-top: 2px;"><path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
             <div style="flex: 1;">
-              <h4 style="margin: 0 0 4px 0; color: #FCA5A5; font-size: 0.95rem;">Telebirr Server Geo-Block / Upstream Timeout</h4>
-              <p style="margin: 0 0 10px 0; font-size: 0.83rem; color: #CBD5E1; line-height: 1.5;">
-                ${safeMsg}
+              <h4 style="margin: 0 0 6px 0; color: #FCA5A5; font-size: 0.96rem;">Telebirr Verification Requires the App</h4>
+              <p style="margin: 0 0 8px 0; font-size: 0.84rem; color: #E2E8F0; line-height: 1.5;">
+                Telebirr verification <strong>cannot be done on a web browser</strong> and requires the mobile app instead. Ethio Telecom blocks cloud servers outside Ethiopia and restricts cross-origin browser access.
               </p>
-              <div style="background: rgba(0, 0, 0, 0.4); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: var(--radius-sm); padding: 12px; margin-top: 6px;">
-                <div style="font-weight: 700; font-size: 0.8rem; color: #90B0FF; margin-bottom: 8px;">
-                  ⚡ Bounce Call Through Ethiopian Device (Client Verification)
-                </div>
-                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                  <button type="button" id="btnBounceSwitchLocal" class="tool-btn tool-btn-scan" style="background: rgba(16, 185, 129, 0.2); border-color: rgba(16, 185, 129, 0.5); color: #34D399; padding: 6px 12px; font-size: 0.78rem; font-weight: 700;">
-                    🇪🇹 Switch to Local Mode &amp; Verify
-                  </button>
-                  <a href="https://transactioninfo.ethiotelecom.et/receipt/${safeRefUrl}" target="_blank" rel="noopener noreferrer" class="tool-btn tool-btn-scan" style="text-decoration: none; padding: 6px 12px; font-size: 0.78rem;">
-                    🔗 Open Official Receipt
-                  </a>
-                  <button type="button" id="btnBouncePaste" class="tool-btn tool-btn-sanitize" style="padding: 6px 12px; font-size: 0.78rem;">
-                    📋 1-Tap Paste &amp; Verify
-                  </button>
-                  <button type="button" class="tool-btn tool-btn-gallery" onclick="openOcrModal(); document.getElementById('ocrFileInput').click();" style="padding: 6px 12px; font-size: 0.78rem;">
-                    🖼️ OCR Receipt Screenshot
-                  </button>
-                </div>
-                <p style="margin: 8px 0 0 0; font-size: 0.74rem; color: var(--color-muted); line-height: 1.4;">
-                  Tip: Because your device is in Ethiopia, the official link loads immediately. You can paste the page text or upload a screenshot to verify instantly.
-                </p>
-              </div>
+              <p style="margin: 0; font-size: 0.76rem; color: var(--color-muted); line-height: 1.45;">
+                Please open the Senay Verifier mobile app (Android / iOS or Capacitor app) on an Ethiopian connection to verify Telebirr receipts automatically. CBE, Dashen, BoA, Awash, CBE Birr, and M-Pesa still verify directly here in your browser.
+              </p>
             </div>
           </div>
         `;
-        document.getElementById('btnBounceSwitchLocal')?.addEventListener('click', () => switchToLocalAndVerify(cleanRef));
-        document.getElementById('btnBouncePaste')?.addEventListener('click', () => openLocalCaptureModal(cleanRef));
         return;
       }
 

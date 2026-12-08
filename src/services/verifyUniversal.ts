@@ -98,7 +98,7 @@ export function buildTelebirrBounceInstructions(reference: string): ClientBounce
     browserStrategies: ['ethiopian_relay_proxy', 'popup_copy_paste', 'screenshot_ocr'],
     nativeStrategies: ['direct_http_fetch_and_bounce', 'mlkit_ocr'],
     note:
-      'Native mobile/server apps in Ethiopia can GET targetUrl directly and POST { reference, html } to bounceEndpoint. Standard browsers cannot fetch ethiotelecom.et directly due to CORS; use an Ethiopian relay proxy (FALLBACK_PROXIES) or SenayVerifierBrowser popup/OCR flow.',
+      'Native mobile apps (React Native / Flutter) and Capacitor/Cordova PWAs (CapacitorHttp) in Ethiopia can GET targetUrl directly and POST { reference, html } to bounceEndpoint. Standard web browsers cannot verify Telebirr directly due to CORS and must display: "Telebirr verification cannot be done on a browser and requires the mobile app instead."',
     payloadTemplate: {
       reference: cleanRef,
       html: '<RAW_HTML_OR_COPIED_RECEIPT_TEXT>',

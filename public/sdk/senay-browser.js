@@ -219,22 +219,30 @@
     }
 
     if (data && data.code === 'GEO_BLOCKED' && data.clientBounce && data.clientBounce.required) {
-      if (opts.allowInteractiveBounce === false || typeof document === 'undefined') {
-        return data;
+      if (opts.allowInteractiveBounce === 'popup' && typeof document !== 'undefined') {
+        return promptPopupBounceModal({
+          baseUrl: baseUrl,
+          apiKey: opts.apiKey,
+          headers: opts.headers,
+          reference: (data.clientBounce.payloadTemplate && data.clientBounce.payloadTemplate.reference) || opts.reference,
+          targetUrl: data.clientBounce.targetUrl,
+          bounceEndpoint: opts.bounceEndpoint || data.clientBounce.bounceEndpoint || '/verify-telebirr',
+          expectedAmount: opts.expectedAmount,
+          amountTolerance: opts.amountTolerance,
+          expectedReceiverAccount: opts.expectedReceiverAccount,
+          expectedReceiverName: opts.expectedReceiverName,
+          autoPopup: opts.autoPopup,
+        });
       }
-      return promptPopupBounceModal({
-        baseUrl: baseUrl,
-        apiKey: opts.apiKey,
-        headers: opts.headers,
-        reference: (data.clientBounce.payloadTemplate && data.clientBounce.payloadTemplate.reference) || opts.reference,
-        targetUrl: data.clientBounce.targetUrl,
-        bounceEndpoint: opts.bounceEndpoint || data.clientBounce.bounceEndpoint || '/verify-telebirr',
-        expectedAmount: opts.expectedAmount,
-        amountTolerance: opts.amountTolerance,
-        expectedReceiverAccount: opts.expectedReceiverAccount,
-        expectedReceiverName: opts.expectedReceiverName,
-        autoPopup: opts.autoPopup,
-      });
+      return {
+        success: false,
+        code: 'BROWSER_UNSUPPORTED_TELEBIRR',
+        requiresApp: true,
+        provider: 'TELEBIRR',
+        error:
+          'Telebirr verification cannot be done on a web browser and requires the mobile app instead.',
+        clientBounce: data.clientBounce,
+      };
     }
 
     return data;

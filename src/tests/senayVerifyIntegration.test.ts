@@ -244,6 +244,11 @@ test('Agent Skill: exposes valid frontmatter and discovery manifest', () => {
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('CapacitorHttp'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('share_target'));
   assert.ok(SENAY_VERIFIER_SKILL_MD.includes('SenayVerifierBrowser'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('BROWSER_UNSUPPORTED_TELEBIRR'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('usesCleartextTraffic'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('mb.cbe.com.et'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('getOcrReferenceVariants'));
+  assert.ok(SENAY_VERIFIER_SKILL_MD.includes('cannot be done on a browser and requires the mobile app'));
 
   const manifest = getSkillIndexManifest('https://verifier.senaycreatives.com');
   assert.equal(manifest.skills.length, 1);
